@@ -12,7 +12,7 @@
 FPS="${FPS:-40}"                 # Max camera + tracking FPS (natural: up to ~120, wide: max 56)
 STREAM_FPS="${STREAM_FPS:-24}"   # Max FPS of the web MJPEG stream (lower = cooler CPU)
 FOV="${FOV:-natural}"            # natural (~80 deg) | wide (~120 deg); also switchable in web UI
-MODEL="${MODEL:-model_occ_256x416}"
+MODEL="${MODEL:-model_occ_320x576}"
 TILT_SIGN="${TILT_SIGN:-1}"
 PORT="${PORT:-8080}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"     # e.g. "--hide-boxes --no-auto-zoom --max-zoom 1.3"

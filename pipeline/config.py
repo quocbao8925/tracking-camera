@@ -14,8 +14,8 @@ APP_DOC = (
 
 
 def resolve_default_model() -> str:
-    """Use occlusion-aware 16:9 `model_occ_256x416` (P=0.889, ~15.5ms async @ 38-40 FPS) by default."""
-    for candidate in ("model_occ_256x416", "model_occ_192x320", "model_192x320", "model", "model_320x320"):
+    """Use occlusion-aware 16:9 `model_occ_320x576` (P=0.889, 576x320, async @ 40 FPS) by default."""
+    for candidate in ("model_occ_320x576", "model_occ_256x416", "model_occ_192x320", "model_192x320", "model", "model_320x320"):
         p = ROOT / candidate
         if (p / "model.ncnn.param").is_file() and (p / "model.ncnn.bin").is_file():
             return str(p)
@@ -24,7 +24,7 @@ def resolve_default_model() -> str:
 
 def parse_args():
     p = argparse.ArgumentParser(description=APP_DOC)
-    p.add_argument("--model", default=resolve_default_model(), help="NCNN model directory (default: model_occ_256x416)")
+    p.add_argument("--model", default=resolve_default_model(), help="NCNN model directory (default: model_occ_320x576)")
     p.add_argument("--camera-backend", choices=("auto", "picamera2", "rpicam"), default="auto")
     p.add_argument(
         "--fov-mode",
@@ -48,9 +48,9 @@ def parse_args():
     p.add_argument("--no-auto-zoom", action="store_false", dest="auto_zoom", help="Disable smart lossless 720p digital zoom")
     p.add_argument("--max-zoom", type=float, default=1.45, help="Gentle lossless digital zoom factor on stream (default: 1.45x)")
     p.add_argument("--hide-boxes", action="store_false", dest="show_boxes", help="Hide bounding boxes & HUD overlays on stream")
-    p.add_argument("--no-fovea", action="store_false", dest="enable_fovea", help="Disable 720p foveated ROI recovery for confirmed far/occluded tracks")
-    p.add_argument("--enable-fovea", action="store_true", dest="enable_fovea", help=argparse.SUPPRESS)
-    p.set_defaults(enable_fovea=True)
+    p.add_argument("--enable-fovea", action="store_true", dest="enable_fovea", help="Enable optional 720p Fovea + SAHI scan for 11m+ targets (default: OFF for steady 40 FPS)")
+    p.add_argument("--no-fovea", action="store_false", dest="enable_fovea", help=argparse.SUPPRESS)
+    p.set_defaults(enable_fovea=False)
     p.add_argument("--no-clahe", action="store_false", dest="enable_clahe", help="Disable automatic dim/backlight CLAHE")
     p.add_argument("--conf", type=float, default=0.18, help="Low detector collection floor for Stage-2 continuation of confirmed tracks")
     p.add_argument("--det-thresh", type=float, default=0.35, help="High-confidence threshold to reject non-person objects")
@@ -69,7 +69,7 @@ def parse_args():
     p.add_argument("--pan-channel", type=int, default=0)
     p.add_argument("--tilt-channel", type=int, default=1)
     p.add_argument("--pan-center", type=float, default=90.0)
-    p.add_argument("--tilt-center", type=float, default=85.0)
+    p.add_argument("--tilt-center", type=float, default=90.0)
     p.add_argument("--pan-min", type=float, default=25.0)
     p.add_argument("--pan-max", type=float, default=155.0)
     p.add_argument("--tilt-min", type=float, default=35.0)

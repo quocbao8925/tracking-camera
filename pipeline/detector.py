@@ -271,20 +271,52 @@ class DetectorWorkerThread(threading.Thread):
                 self._res_cond.notify_all()
 
 
-def select_fovea_target(tracks_internal: list, frame_h: int) -> tuple[float, float] | None:
-    """Pick a confirmed distant or partially-occluded track (`hits >= 4`) that briefly dropped for 720p ROI recovery."""
-    candidates = []
+def select_fovea_target(
+    tracks_internal: list,
+    frame_w: int,
+    frame_h: int,
+    allow_proactive: bool = True,
+    empty_scan: bool = False,
+) -> tuple[tuple[float, float] | None, bool]:
+    """Select 720p 1:1 HD crop center `(fovea_xy, is_urgent)` for far (~11m+) & partially occluded subjects.
+
+    Priority 1 (Urgent reactive recovery): Confirmed track (`hits >= 3` or established `hits >= 5`)
+      that is small (`bh <= 0.32*H`) or upper-body occluded (`bh/bw <= 1.45`) and dropped for 1..6 cycles.
+    Priority 2 (Proactive 720p lock): Confirmed distant track (`bh <= 0.25*H`, ~7.5-15m range) stays
+      alternately refreshed at 1:1 HD resolution instead of waiting until the full-frame model loses it.
+    Priority 3 (SAHI center-horizon scan): When no targets exist, periodically probe center horizon in
+      1:1 720p resolution so a person entering at 11-15m can initialize cleanly.
+    """
+    urgent: list[tuple[int, int, float, float]] = []
+    proactive: list[tuple[float, int, float, float]] = []
+
     for t in tracks_internal:
-        if t.hits < 4 or t.is_lost:
+        if t.hits < 3:
+            continue
+        if t.is_lost and (t.hits < 5 or t.time_since_update > 6):
             continue
         bx = t.bbox
         bw = max(1.0, float(bx[2] - bx[0]))
         bh = max(1.0, float(bx[3] - bx[1]))
-        is_far_or_upper_occ = (bh <= 0.30 * frame_h) or (bh / bw <= 1.45)
-        if is_far_or_upper_occ and 1 <= t.time_since_update <= 4:
-            candidates.append((t.time_since_update, -t.hits, 0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3])))
-    if not candidates:
-        return None
-    candidates.sort(reverse=True)
-    _, _, cx, cy = candidates[0]
-    return (float(cx), float(cy))
+        cx, cy = 0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3])
+        is_far_or_upper_occ = (bh <= 0.32 * frame_h) or (bh / bw <= 1.45)
+
+        if is_far_or_upper_occ and 1 <= t.time_since_update <= 6:
+            urgent.append((t.time_since_update, -t.hits, cx, cy))
+        elif allow_proactive and not t.is_lost and bh <= 0.25 * frame_h:
+            proactive.append((bh / float(max(1, frame_h)), -t.hits, cx, cy))
+
+    if urgent:
+        urgent.sort(reverse=True)
+        _, _, cx, cy = urgent[0]
+        return (float(cx), float(cy)), True
+
+    if proactive:
+        proactive.sort()  # smallest (farthest) confirmed target first
+        _, _, cx, cy = proactive[0]
+        return (float(cx), float(cy)), False
+
+    if empty_scan and not tracks_internal:
+        return (0.5 * float(frame_w), 0.48 * float(frame_h)), False
+
+    return None, False

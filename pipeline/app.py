@@ -46,10 +46,11 @@ def main() -> None:
 
     model_path = Path(args.model)
     model_name = model_path.name
-    model_hw = parse_model_imgsz(model_path, default_hw=(320, 320))
-    # Request 16:9 PiSP `lores` matching model width (e.g. 320x180 for 320x320) -> zero CPU resize!
-    lores_w = model_hw[1]
-    lores_h = max(64, int(round(lores_w * args.height / args.width)) // 2 * 2)
+    model_hw = parse_model_imgsz(model_path, default_hw=(320, 576))
+    # Request exact-aspect 16:9 PiSP `lores` fitting inside model dimensions (e.g. 568x320 for 320x576) -> zero CPU resize!
+    scale_lores = min(model_hw[1] / max(1, args.width), model_hw[0] / max(1, args.height))
+    lores_w = max(64, int(round(args.width * scale_lores)) // 2 * 2)
+    lores_h = max(64, int(round(args.height * scale_lores)) // 2 * 2)
 
     # Per-mode lens geometry (switchable live from the web UI: natural ~80 deg <-> wide ~120 deg diagonal)
     def build_geometry(mode: str, allow_override: bool):
@@ -135,6 +136,7 @@ def main() -> None:
     frames_since_det = 999
     empty_det_streak = 0
     fovea_cooldown = 0
+    det_submit_count = 0
     prev_frame_servo: tuple[float, float] | None = None
     last_locked_id: int | None = None
     cached_detections: list = []
@@ -189,28 +191,34 @@ def main() -> None:
             if fresh_det is not None and fresh_det[0] < discard_det_before_seq:
                 fresh_det = None  # detection computed on the previous FOV geometry
 
-            # 3. Adaptive detector pacing + Foveated 720p Far-Range ROI trigger
+            # 3. Adaptive detector pacing + Proactive 720p Foveated Far-Range ROI & SAHI horizon scan
             base_k = max(1, args.frame_skip)
             has_targets = bool(tracker.tracks) if is_group_mode else (tracker.locked_id is not None)
             if fovea_cooldown > 0:
                 fovea_cooldown -= 1
-            fovea_xy = (
-                select_fovea_target(tracker.tracks, args.height)
-                if (args.enable_fovea and fovea_cooldown == 0)
-                else None
-            )
+            if args.enable_fovea:
+                fovea_xy, fovea_urgent = select_fovea_target(
+                    tracker.tracks,
+                    args.width,
+                    args.height,
+                    allow_proactive=(fovea_cooldown == 0),
+                    empty_scan=(not has_targets and fovea_cooldown == 0 and (det_submit_count % 3 == 2)),
+                )
+            else:
+                fovea_xy, fovea_urgent = None, False
 
+            min_k = 2 if det_ms_ema > 22.0 else 1
             if not args.adaptive_skip:
                 eff_k = base_k
-            elif fovea_xy is not None:
-                eff_k = 1  # Immediately verify fading distant target in 720p native crop!
+            elif fovea_urgent:
+                eff_k = min_k  # Immediately verify fading distant target in 720p native crop without saturating heavy models
             elif not has_targets:
-                eff_k = 1 if empty_det_streak < 8 else (2 if empty_det_streak < 24 else max(3, base_k))
+                eff_k = min_k if empty_det_streak < 8 else (2 if empty_det_streak < 24 else max(3, base_k))
             else:
                 servo_resting = (servo is None) or servo.state_label.startswith("REST")
                 fast_motion = abs(euro_pan.velocity) > 10.0 or abs(euro_tilt.velocity) > 8.0
                 if fast_motion:
-                    eff_k = 1
+                    eff_k = min_k
                 elif servo_resting and abs(euro_pan.velocity) < 3.5:
                     eff_k = max(base_k, 3)
                 else:
@@ -219,8 +227,9 @@ def main() -> None:
             if frames_since_det >= eff_k and not det_worker.busy:
                 det_lores = lores_bgr if lores_bgr is not None else main_bgr
                 det_worker.submit(f_seq, t_cap, det_lores, main_bgr, lux=lux, fovea_xy=fovea_xy)
+                det_submit_count += 1
                 if fovea_xy is not None:
-                    fovea_cooldown = 5
+                    fovea_cooldown = 3
                 frames_since_det = 0
                 # Only wait inline if using a super-light <12ms model; for 320x576 (~25ms), pipeline asynchronously!
                 if fresh_det is None and (0.0 < det_ms_ema <= 12.5):

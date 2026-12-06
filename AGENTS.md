@@ -32,7 +32,7 @@ Engineering instructions, architectural invariants, and learned hardware pitfall
 - Ops & Models:
   - `start_tracking.sh`: Launcher (`bg` / `fg` / `stop`), controlled via env vars `FPS`, `STREAM_FPS`, `FOV`, `MODEL`, `TILT_SIGN`, `PORT`, `EXTRA_ARGS`.
   - `power_watch.py`: Real-time 1 Hz PMIC ADC rail power (`W`), core `V x A`, `5V`, temperature, and fan RPM monitor.
-  - `model_occ_256x416/` (default) & `model_occ_192x320/`: Active NCNN FP16 models exported from `p3p4_occ.pt`.
+  - `model_occ_320x576/` (default, `576x320`, ~27-28 ms FP16), `model_occ_256x416/` (~15.5 ms), & `model_occ_192x320/` (~8 ms): Active NCNN FP16 models exported from `p3p4_occ.pt`.
 
 ---
 
@@ -51,8 +51,8 @@ Do not break thread affinity (`--pin-cores` default `True`):
    - **DO NOT** set `OMP_WAIT_POLICY=PASSIVE` or `GOMP_SPINCOUNT=0`: tested on Pi 5 NCNN ARM64, forcing passive barriers increased `det_ms` from `15.5 ms` to `18.1 ms` and raised CPU load ~20% due to futex wake overhead.
 
 2. **Model Choice & False-Positive Protection**:
-   - Default model is `model_occ_256x416` (`P=0.8890`, `0` synthetic furniture false positives). Do **NOT** switch default to `context_deep` (`person_p3p4_context_deep_cutmix_lr001_seed0`), which hallucinated chairs/ceiling crops.
-   - Keep strict new-track spawn gating (`det_thresh=0.35`, `new_track_thresh=0.40`, `min_hits=3` in group mode). Low-confidence matching (`0.18..0.35`), Stage-2.5 `_associate_partial_occlusion`, and 720p Fovea ROI (`hits >= 4`) MUST stay restricted to **already-confirmed tracks** so furniture never spawns tracks.
+   - Default model is `model_occ_320x576` (`P=0.8890`, `568x320` zero-resize `lores` + `576x320` input, `0` synthetic furniture false positives). Do **NOT** switch default to `context_deep` (`person_p3p4_context_deep_cutmix_lr001_seed0`), which hallucinated chairs/ceiling crops.
+   - Keep strict new-track spawn gating (`det_thresh=0.35`, `new_track_thresh=0.40`, `min_hits=3` in group mode). Low-confidence matching (`0.18..0.35`) and Stage-2.5 `_associate_partial_occlusion` stay restricted to **already-confirmed tracks** so furniture never spawns tracks. Proactive Fovea / SAHI (`--enable-fovea`) is OFF by default and `app.py` enforces `min_k = 2` whenever `det_ms_ema > 22 ms` so high-res `model_occ_320x576` sustains 40 FPS without saturating Cores `{2, 3}` during servo rotation.
 
 3. **Sensor FOV Modes & Live Reconfiguration**:
    - `natural` (`--fov-mode natural`, default): IMX708 `1536x864` center-crop -> `78.9° x 49.7°` rectilinear FOV (matches COCO lens distribution, boosts far/occluded pixel area `2.31x`, supports up to ~`120 FPS`).

@@ -106,9 +106,20 @@ class CameraCaptureThread(threading.Thread):
         }
         if hasattr(controls, "AfSpeedEnum"):
             ctrl["AfSpeed"] = controls.AfSpeedEnum.Fast
+        if hasattr(controls, "AfRangeEnum"):
+            ctrl["AfRange"] = controls.AfRangeEnum.Normal
         # CentreWeighted metering protects speaker faces from ceiling/projector backlight underexposure
         if hasattr(controls, "AeMeteringModeEnum"):
             ctrl["AeMeteringMode"] = controls.AeMeteringModeEnum.CentreWeighted
+        avail_ctrls = getattr(picam2, "camera_controls", {}) or {}
+        if "Sharpness" in avail_ctrls or hasattr(controls, "Sharpness"):
+            ctrl["Sharpness"] = 1.5
+        if (
+            ("NoiseReductionMode" in avail_ctrls)
+            and hasattr(controls, "draft")
+            and hasattr(controls.draft, "NoiseReductionModeEnum")
+        ):
+            ctrl["NoiseReductionMode"] = controls.draft.NoiseReductionModeEnum.Minimal
 
         lores_fmt = "RGB888"
         try:

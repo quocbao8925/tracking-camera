@@ -1,12 +1,12 @@
 # Raspberry Pi 5 Active Speaker Tracking (40 FPS Multi-Core PiSP + YOLO26 Occlusion-Aware NCNN FP16 + Natural 79° FOV + Silent SIMC PID)
 
-Real-time ~40 FPS active framing runtime for **Raspberry Pi 5**, **Pi Camera Module 3 Wide (`imx708_wide`)**, **YOLO26 `p3p4-context-occ` (`model_occ_256x416`) NCNN FP16**, **Partial-Occlusion `SpeakerFastTracker`**, and **Waveshare PCA9685 Pan-Tilt HAT**.
+Real-time ~40 FPS active framing runtime for **Raspberry Pi 5**, **Pi Camera Module 3 Wide (`imx708_wide`)**, **YOLO26 `p3p4-context-occ` (`model_occ_320x576`) NCNN FP16**, **Partial-Occlusion `SpeakerFastTracker`**, and **Waveshare PCA9685 Pan-Tilt HAT**.
 
 ## Key Capabilities
 
-1. **Far-Range & Occlusion Resilience (Zero False Positives)**:
-   - **Natural `78.9° x 49.7°` Sensor Mode (`1536x864` default, `--fov-mode natural`)**: Eliminates `120°` ultra-wide barrel/perspective mismatch against COCO training data and boosts optical pixel area on far/occluded people by **`2.31x`** while Pan-Tilt (`25°–155°`) sweeps `208.9°` of the room (`--fov-mode wide` restores `120°` diagonal if needed).
-   - **Occlusion-Guided `model_occ_256x416` (`P=0.8890`, ~15.5 ms FP16)**: Trained with `DetectOcc` occlusion guidance + `416x256` 16:9 resolution + 720p Foveated ROI recovery (`3.9x` base pixel area, up to `15x` in fovea) with zero furniture hallucinations.
+1. **Far-Range (11m+) & Occlusion Resilience (Zero False Positives)**:
+   - **Natural `78.9° x 49.7°` Sensor Mode (`1536x864` default, `--fov-mode natural`) + PiSP Sharpness (`1.5`, `AfRange.Normal`, minimal denoise)**: Eliminates `120°` ultra-wide barrel/perspective mismatch against COCO training data and boosts optical pixel area on far/occluded people by **`2.31x`**.
+   - **High-Res Occlusion-Guided `model_occ_320x576` (`P=0.8890`, `576x320`, ~27–28 ms FP16) + Proactive 720p Fovea / SAHI**: Sustains `~40 FPS` asynchronously while locking onto distant (`11m+`) and chair/desk-occluded subjects at 1:1 720p clarity without furniture false positives.
    - **Stage-2.5 Partial-Occlusion Tracker & Truncation-Safe Constant-Gain KF**: Preserves exact Track IDs when speakers step behind or emerge from behind desks, chairs, or podiums without velocity explosions.
 
 2. **100% Silent Tilt & Pan Servo Control (`REST-QUIET` / `HOLD-QUIET`)**:
