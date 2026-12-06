@@ -1,0 +1,32 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Runtime logs, PIDs & temporary captures
+run.log
+run.pid
+*.log
+*.pid
+*.tmp
+*.bak
+latest_pi_snapshot.jpg
+*.mp4
+*.avi
+
+# Virtual environments & OS/IDE clutter
+.venv/
+venv/
+ai_env/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Unused/experimental old model exports (keep active model_occ_* tracked)
+model/
+model_192x320/
+model_256x416/
+model_320x320/
+model_deep_*/
