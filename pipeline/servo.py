@@ -74,6 +74,163 @@ class ServoThread(threading.Thread):
         self.pwm_relaxed_pan = False
         self.pwm_relaxed_tilt = False
 
+        self.manual_mode = False
+        self._manual_pan = float(args.pan_center)
+        self._manual_tilt = float(args.tilt_center)
+        self._manual_jog = (0.0, 0.0)
+        self._manual_jog_until = 0.0
+
+    def _clamp_pan(self, deg: float) -> float:
+        return max(float(self.args.pan_min), min(float(self.args.pan_max), float(deg)))
+
+    def _clamp_tilt(self, deg: float) -> float:
+        return max(float(self.args.tilt_min), min(float(self.args.tilt_max), float(deg)))
+
+    def get_manual_state(self) -> dict:
+        with self._cmd_lock:
+            return {
+                "servo_enabled": True,
+                "manual_mode": bool(self.manual_mode),
+                "pan_deg": round(float(self.pan_deg), 1),
+                "tilt_deg": round(float(self.tilt_deg), 1),
+                "target_pan_deg": round(float(self._manual_pan), 1),
+                "target_tilt_deg": round(float(self._manual_tilt), 1),
+                "pan_min": float(self.args.pan_min),
+                "pan_max": float(self.args.pan_max),
+                "tilt_min": float(self.args.tilt_min),
+                "tilt_max": float(self.args.tilt_max),
+                "servo_state": self.state_label,
+            }
+
+    def set_manual_mode(self, enabled: bool) -> dict:
+        with self._cmd_lock:
+            want = bool(enabled)
+            if want and not self.manual_mode:
+                self._manual_pan = self._clamp_pan(self.pan_deg)
+                self._manual_tilt = self._clamp_tilt(self.tilt_deg)
+            self.manual_mode = want
+            self._manual_jog = (0.0, 0.0)
+            self._manual_jog_until = 0.0
+            if not want:
+                self._last_target_mono = time.monotonic()
+        return self.get_manual_state()
+
+    def manual_step(self, dx_dir: float, dy_dir: float, step_deg: float = 6.0) -> dict:
+        pan_sign = 1.0 if float(self.args.pan_sign) >= 0.0 else -1.0
+        tilt_sign = 1.0 if float(self.args.tilt_sign) >= 0.0 else -1.0
+        step = max(0.5, min(45.0, float(step_deg)))
+        with self._cmd_lock:
+            if not self.manual_mode:
+                self._manual_pan = self._clamp_pan(self.pan_deg)
+                self._manual_tilt = self._clamp_tilt(self.tilt_deg)
+                self.manual_mode = True
+            self._manual_jog = (0.0, 0.0)
+            self._manual_jog_until = 0.0
+            self._manual_pan = self._clamp_pan(self._manual_pan + float(dx_dir) * pan_sign * step)
+            self._manual_tilt = self._clamp_tilt(self._manual_tilt + float(dy_dir) * tilt_sign * step)
+        return self.get_manual_state()
+
+    def manual_jog(
+        self, dx_dir: float, dy_dir: float, rate_deg_s: float = 28.0, duration_s: float = 0.45
+    ) -> dict:
+        dx = max(-1.0, min(1.0, float(dx_dir)))
+        dy = max(-1.0, min(1.0, float(dy_dir)))
+        if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+            return self.manual_stop()
+        pan_sign = 1.0 if float(self.args.pan_sign) >= 0.0 else -1.0
+        tilt_sign = 1.0 if float(self.args.tilt_sign) >= 0.0 else -1.0
+        rate = max(5.0, min(60.0, float(rate_deg_s)))
+        dur = max(0.1, min(1.5, float(duration_s)))
+        with self._cmd_lock:
+            was_jogging = self.manual_mode and (self._manual_jog != (0.0, 0.0))
+            if not self.manual_mode or not was_jogging:
+                self._manual_pan = self._clamp_pan(self.pan_deg)
+                self._manual_tilt = self._clamp_tilt(self.tilt_deg)
+            self.manual_mode = True
+            self._manual_jog = (dx * pan_sign * rate, dy * tilt_sign * rate)
+            self._manual_jog_until = time.monotonic() + dur
+        return self.get_manual_state()
+
+    def manual_stop(self) -> dict:
+        with self._cmd_lock:
+            self._manual_jog_until = 0.0
+        return self.get_manual_state()
+
+    def manual_center(self) -> dict:
+        with self._cmd_lock:
+            self.manual_mode = True
+            self._manual_jog = (0.0, 0.0)
+            self._manual_jog_until = 0.0
+            self._manual_pan = self._clamp_pan(self.args.pan_center)
+            self._manual_tilt = self._clamp_tilt(self.args.tilt_center)
+        return self.get_manual_state()
+
+    def handle_manual_command(self, params: dict) -> dict:
+        def _q(key: str, default: str = "") -> str:
+            val = params.get(key, default)
+            if isinstance(val, (list, tuple)):
+                return str(val[0]) if val else default
+            return str(val)
+
+        def _qf(key: str, default: float) -> float:
+            try:
+                return float(_q(key, str(default)))
+            except (TypeError, ValueError):
+                return float(default)
+
+        cmd = _q("cmd", "status").strip().lower()
+        if cmd == "status":
+            res = self.get_manual_state()
+            res["ok"] = True
+            return res
+        if cmd == "mode":
+            if _q("toggle") in ("1", "true", "yes"):
+                res = self.set_manual_mode(not self.manual_mode)
+            else:
+                en = _q("enable", "1").strip().lower() in ("1", "true", "yes", "on")
+                res = self.set_manual_mode(en)
+            res["ok"] = True
+            return res
+        if cmd == "step":
+            dx = max(-1.0, min(1.0, _qf("dx", 0.0)))
+            dy = max(-1.0, min(1.0, _qf("dy", 0.0)))
+            step = _qf("step", 6.0)
+            res = self.manual_step(dx, dy, step_deg=step)
+            res["ok"] = True
+            return res
+        if cmd == "jog":
+            dx = max(-1.0, min(1.0, _qf("dx", 0.0)))
+            dy = max(-1.0, min(1.0, _qf("dy", 0.0)))
+            rate = _qf("rate", 28.0)
+            dur = _qf("dur", 0.45)
+            res = self.manual_jog(dx, dy, rate_deg_s=rate, duration_s=dur)
+            res["ok"] = True
+            return res
+        if cmd == "stop":
+            res = self.manual_stop()
+            res["ok"] = True
+            return res
+        if cmd == "center":
+            res = self.manual_center()
+            res["ok"] = True
+            return res
+        if cmd == "set":
+            with self._cmd_lock:
+                self.manual_mode = True
+                self._manual_jog = (0.0, 0.0)
+                self._manual_jog_until = 0.0
+                if "pan" in params:
+                    self._manual_pan = self._clamp_pan(_qf("pan", self._manual_pan))
+                if "tilt" in params:
+                    self._manual_tilt = self._clamp_tilt(_qf("tilt", self._manual_tilt))
+            res = self.get_manual_state()
+            res["ok"] = True
+            return res
+        res = self.get_manual_state()
+        res["ok"] = False
+        res["error"] = f"Unknown ptz command: {cmd}"
+        return res
+
     def publish_optical_error(
         self, err_x: float, derr_x: float, err_y: float, derr_y: float, t_meas: float, force_wake: bool = False
     ) -> None:
@@ -202,6 +359,7 @@ class ServoThread(threading.Thread):
             settled_since: list[float | None] = [boot_grace, boot_grace]
             pwm_relaxed: list[bool] = [False, False]
             relax_delays = (max(0.20, float(self.args.relax_after) + 0.10), max(0.18, float(self.args.relax_after)))
+            prev_manual = False
 
             while not self.stop.is_set():
                 sleep_dur = next_tick - time.monotonic()
@@ -214,10 +372,35 @@ class ServoThread(threading.Thread):
                 next_tick = max(now + 0.002, next_tick + period)
 
                 with self._cmd_lock:
-                    cmd = self._opt_error
-                    since_seen = now - self._last_target_mono
+                    is_manual = bool(self.manual_mode)
+                    if is_manual:
+                        jog_vp, jog_vt = self._manual_jog
+                        if (abs(jog_vp) > 1e-3 or abs(jog_vt) > 1e-3) and now < self._manual_jog_until:
+                            self._manual_pan = self._clamp_pan(self._manual_pan + jog_vp * dt)
+                            self._manual_tilt = self._clamp_tilt(self._manual_tilt + jog_vt * dt)
+                        elif self._manual_jog != (0.0, 0.0):
+                            self._manual_jog = (0.0, 0.0)
+                            self._manual_pan = self._clamp_pan(pan_pid.angle + 0.10 * pan_pid.velocity)
+                            self._manual_tilt = self._clamp_tilt(tilt_pid.angle + 0.10 * tilt_pid.velocity)
+                        m_pan = self._manual_pan
+                        m_tilt = self._manual_tilt
+                        cmd = None
+                        since_seen = 0.0
+                    else:
+                        cmd = self._opt_error
+                        since_seen = now - self._last_target_mono
 
-                if cmd is not None:
+                if is_manual != prev_manual:
+                    pan_pid.reset_state()
+                    tilt_pid.reset_state()
+                    prev_manual = is_manual
+
+                if is_manual:
+                    new_pan, moved_pan = pan_pid.step_to_angle(m_pan, dt, max_speed_deg_s=42.0, settle_tol_deg=0.35)
+                    new_tilt, moved_tilt = tilt_pid.step_to_angle(m_tilt, dt, max_speed_deg_s=36.0, settle_tol_deg=0.35)
+                    mode_home = False
+                    cur_ex, cur_ey = m_pan - new_pan, m_tilt - new_tilt
+                elif cmd is not None:
                     ex, dex, ey, dey, t_meas, fwake = cmd
                     age = max(0.0, now - t_meas)
                     new_pan, moved_pan = pan_pid.step_ibvs(ex, dex, age, dt, force_wake=fwake)
@@ -277,7 +460,12 @@ class ServoThread(threading.Thread):
                 self.pwm_relaxed_pan = pwm_relaxed[0]
                 self.pwm_relaxed_tilt = pwm_relaxed[1]
                 both_quiet = pwm_relaxed[0] and pwm_relaxed[1]
-                if mode_home and (pan_pid.active or tilt_pid.active):
+                if is_manual:
+                    if pan_pid.active or tilt_pid.active:
+                        self.state_label = "MANUAL"
+                    else:
+                        self.state_label = "MANUAL-QUIET" if both_quiet else "MANUAL"
+                elif mode_home and (pan_pid.active or tilt_pid.active):
                     self.state_label = "HOME"
                 elif pan_pid.active or tilt_pid.active:
                     self.state_label = "TRACK"

@@ -434,6 +434,17 @@ class SpeakerFastTracker:
                 t.group_weight = max(float(t.group_weight), 0.35)
         print("[FastTracker] Mode -> GROUP FRAMING (75% Chebyshev + 25% Centroid)", flush=True)
 
+    def set_speaker_standby(self) -> None:
+        """Switch into SPEAKER mode awaiting target lock/enrollment when no target is selected yet."""
+        self.multi_target = False
+        self.min_hits = 2
+        self.locked_id = None
+        self.reid_enrolled = False
+        self.enrolled_speaker_id = None
+        for t in self.tracks:
+            t.group_weight = 0.0
+        print("[FastTracker] Mode -> SPEAKER STANDBY (awaiting target)", flush=True)
+
     def apply_reid_lock(self, track_id: int) -> int | None:
         """Assign speaker lock to Re-ID verified track, restoring canonical enrolled ID if active."""
         if self.multi_target:

@@ -209,11 +209,71 @@ def main() -> None:
         else None
     )
     browser_timer: threading.Timer | None = None
+    mode_req_lock = threading.Lock()
+    mode_req_state: dict = {"seq": 0, "action": None, "tid": None}
+    cur_mode_state = {"framing_mode": framing_mode, "locked_id": None}
+
+    def request_framing_mode(params: dict | None = None) -> dict:
+        params = params or {}
+
+        def _q(key: str, default: str = "") -> str:
+            val = params.get(key, default)
+            if isinstance(val, (list, tuple)):
+                return str(val[0]) if val else default
+            return str(val)
+
+        want = _q("mode", "toggle").strip().lower()
+        action = _q("action", "").strip().lower()
+        tid_raw = _q("tid", "").strip()
+        target_tid: int | None = None
+        if tid_raw:
+            try:
+                target_tid = int(tid_raw)
+            except ValueError:
+                target_tid = None
+
+        with mode_req_lock:
+            cur_mode = cur_mode_state["framing_mode"]
+            if action == "next":
+                next_mode = "speaker"
+            elif want in ("group", "speaker"):
+                next_mode = want
+            else:
+                next_mode = "speaker" if cur_mode == "group" else "group"
+
+            if sem_worker is not None:
+                if next_mode == "group":
+                    sem_worker.request_unlock_group()
+                elif action == "next":
+                    sem_worker.request_speaker_lock(action="next")
+                else:
+                    sem_worker.request_speaker_lock(
+                        target_tid=target_tid,
+                        action="tid" if target_tid is not None else "center",
+                    )
+            else:
+                mode_req_state["seq"] += 1
+                mode_req_state["action"] = "next" if action == "next" else next_mode
+                mode_req_state["tid"] = target_tid
+
+            cur_mode_state["framing_mode"] = next_mode
+            return {
+                "ok": True,
+                "framing_mode": next_mode,
+                "requested_mode": next_mode,
+                "action": action or next_mode,
+                "semantic_enabled": sem_worker is not None,
+                "locked_id": cur_mode_state["locked_id"],
+            }
+
     if stream:
         stream.fov_mode = active_fov
         stream.fov_toggle_cb = camera.request_fov
+        stream.mode_toggle_cb = request_framing_mode
         if sem_worker is not None:
             stream.unlock_group_cb = sem_worker.request_unlock_group
+        else:
+            stream.unlock_group_cb = lambda: request_framing_mode({"mode": "group"})
         stream.start()
         if os.name == "nt":
             open_host = "127.0.0.1" if args.stream_host in ("0.0.0.0", "", "::") else args.stream_host
@@ -231,6 +291,8 @@ def main() -> None:
     servo = ServoThread(args, pose_history, stop) if args.enable_servo else None
     if servo:
         servo.start()
+        if stream:
+            stream.ptz_cb = servo.handle_manual_command
 
     boot_t = time.monotonic()
     started = boot_t
@@ -240,6 +302,8 @@ def main() -> None:
     det_ms_ema = 0.0
     pipeline_fps = 0.0
     ai_fps = 0.0
+    prev_manual_mode = False
+    last_manual_mode_seq = 0
     fovea_hits = 0
     track_ts: deque[float] = deque()
     ai_ts: deque[float] = deque()
@@ -269,7 +333,7 @@ def main() -> None:
     cached_temp_c = read_cpu_temp_c()
     last_temp_t = boot_t
     last_stream_push_t = 0.0
-    stream_push_interval = 0.80 / max(1.0, float(args.stream_fps))
+    stream_push_interval = min(0.015, 0.45 / max(1.0, float(args.stream_fps)))
 
     try:
         while not stop.is_set():
@@ -483,6 +547,57 @@ def main() -> None:
                     euro_pan.reset()
                     euro_tilt.reset()
                     last_locked_id = None
+                elif sem_snap.command_type == "SPEAKER_STANDBY":
+                    last_sem_audit_seq = sem_snap.audit_seq
+                    overlap_armed = False
+                    prev_live_count = 0
+                    audit_pending_until = 0.0
+                    prev_reid_urgent = False
+                    tracker.set_speaker_standby()
+                    framing_mode = "speaker"
+                    euro_pan.reset()
+                    euro_tilt.reset()
+                    last_locked_id = None
+
+            with mode_req_lock:
+                if mode_req_state["seq"] != last_manual_mode_seq:
+                    last_manual_mode_seq = mode_req_state["seq"]
+                    req_act = mode_req_state["action"]
+                    req_tid = mode_req_state["tid"]
+                else:
+                    req_act = None
+                    req_tid = None
+            if req_act is not None:
+                if req_act == "group":
+                    tracker.set_group_mode()
+                    framing_mode = "group"
+                    last_locked_id = None
+                else:
+                    cand_tracks = [t for t in tracker.tracks if t.hits >= 1]
+                    chosen_tid: int | None = None
+                    if req_tid is not None and any(int(t.track_id) == req_tid for t in cand_tracks):
+                        chosen_tid = req_tid
+                    elif req_act == "next" and len(cand_tracks) >= 2:
+                        ids = sorted(int(t.track_id) for t in cand_tracks)
+                        chosen_tid = next((i for i in ids if tracker.locked_id is None or i > tracker.locked_id), ids[0])
+                    elif cand_tracks:
+                        live_c = [t for t in cand_tracks if not (t.is_lost or t.is_occluded or t.time_since_update > 0)] or cand_tracks
+                        cx_ref, cy_ref = 0.5 * args.width, 0.5 * args.height
+                        chosen_tid = int(
+                            min(
+                                live_c,
+                                key=lambda t: ((0.5 * (t.bbox[0] + t.bbox[2]) - cx_ref) ** 2 + (0.5 * (t.bbox[1] + t.bbox[3]) - cy_ref) ** 2),
+                            ).track_id
+                        )
+                    if chosen_tid is not None:
+                        tracker.set_speaker_lock(chosen_tid, reid_enrolled=False)
+                        last_locked_id = chosen_tid
+                    else:
+                        tracker.set_speaker_standby()
+                        last_locked_id = None
+                    framing_mode = "speaker"
+                euro_pan.reset()
+                euro_tilt.reset()
 
             if sem_snap.audit_seq != last_sem_audit_seq:
                 last_sem_audit_seq = sem_snap.audit_seq
@@ -505,6 +620,10 @@ def main() -> None:
                             euro_tilt.reset()
                             last_locked_id = new_lid
 
+            with mode_req_lock:
+                cur_mode_state["framing_mode"] = framing_mode
+                cur_mode_state["locked_id"] = tracker.locked_id
+
             active_boxes = tracker.get_active_track_boxes()
             now_sub = time.monotonic()
             if framing_mode == "speaker" and tracker.reid_enrolled and tracker.locked_id is not None:
@@ -524,7 +643,8 @@ def main() -> None:
                 if (framing_mode == "group" and sem_snap.hold_action is None and sem_snap.hand_landmarks_2d is None)
                 else 0.065
             )
-            if sem_worker is not None and (urgent_edge or (now_sub - last_sem_submit_t) >= sem_submit_dt):
+            sem_manual_due = bool(sem_worker is not None and sem_worker.has_manual_request and framing_mode == "group")
+            if sem_worker is not None and (urgent_edge or sem_manual_due or (now_sub - last_sem_submit_t) >= sem_submit_dt):
                 sem_worker.submit(main_bgr, active_boxes, framing_mode, tracker.locked_id, reid_urgent=reid_urgent)
                 last_sem_submit_t = now_sub
 
@@ -567,7 +687,14 @@ def main() -> None:
                 else:
                     last_locked_id = None
 
-            if hub_anchor is not None:
+            cur_manual_mode = bool(servo and servo.manual_mode)
+            if prev_manual_mode and not cur_manual_mode:
+                euro_pan.reset()
+                euro_tilt.reset()
+            prev_manual_mode = cur_manual_mode
+            if cur_manual_mode:
+                pass
+            elif hub_anchor is not None:
                 opt_x_deg, opt_y_deg = cam_model.pixel_to_angle_deg(hub_anchor[0], hub_anchor[1])
                 filt_ex, dex = euro_pan.filter(opt_x_deg, t_cap)
                 filt_ey, dey = euro_tilt.filter(opt_y_deg, t_cap)
@@ -635,6 +762,7 @@ def main() -> None:
                     "hand2_landmarks_2d": sem_snap.hand2_landmarks_2d,
                     "palm_center": sem_snap.palm_center,
                     "palm_size": sem_snap.palm_size,
+                    "manual_mode": cur_manual_mode,
                     "banner_text": eff_banner_text,
                     "banner_until": eff_banner_until,
                 }
@@ -680,11 +808,17 @@ def main() -> None:
                         "grace_rem": round(sem_snap.grace_rem, 2),
                         "grace_sec": round(sem_snap.grace_sec, 1),
                         "banner_text": eff_banner_text,
+                        "servo_enabled": bool(servo is not None),
+                        "manual_mode": cur_manual_mode,
                         "servo_state": servo_state,
                         "pwm_relaxed": bool(servo.pwm_relaxed_pan and servo.pwm_relaxed_tilt) if servo else False,
                         "tilt_silent": bool(servo.pwm_relaxed_tilt) if servo else False,
                         "pan_deg": pan_d,
                         "tilt_deg": tilt_d,
+                        "pan_min": round(float(args.pan_min), 1),
+                        "pan_max": round(float(args.pan_max), 1),
+                        "tilt_min": round(float(args.tilt_min), 1),
+                        "tilt_max": round(float(args.tilt_max), 1),
                         "err_pan_deg": round(servo.err_pan, 2) if servo else 0.0,
                         "err_tilt_deg": round(servo.err_tilt, 2) if servo else 0.0,
                         "servo_duty_pct": duty_d,

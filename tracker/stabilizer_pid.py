@@ -306,15 +306,22 @@ class AxisIBVSPID:
         desired_servo_vel = self.sign * opt_vel_cmd
         return self._slew_to_velocity(desired_servo_vel, dt)
 
-    def step_to_angle(self, target_angle_deg: float, dt: float) -> tuple[float, bool]:
-        """Smoothly return toward home angle when no speaker has been seen for `return_home_after` seconds."""
+    def step_to_angle(
+        self,
+        target_angle_deg: float,
+        dt: float,
+        max_speed_deg_s: float = 32.0,
+        settle_tol_deg: float = 0.6,
+    ) -> tuple[float, bool]:
+        """Smoothly move toward target angle with velocity clamping and S-curve deceleration."""
         err = max(self.min_deg, min(self.max_deg, target_angle_deg)) - self.angle
-        if abs(err) <= 0.6:
+        if abs(err) <= settle_tol_deg:
             self.active = False
             if abs(self.velocity) > 1e-3:
                 return self._slew_to_velocity(0.0, dt)
             self.velocity = 0.0
             return self.angle, False
         self.active = True
-        desired_vel = max(-32.0, min(32.0, 2.4 * err))
+        v_lim = max(1.0, float(max_speed_deg_s))
+        desired_vel = max(-v_lim, min(v_lim, 2.8 * err))
         return self._slew_to_velocity(desired_vel, dt)
