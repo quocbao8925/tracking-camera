@@ -94,7 +94,7 @@ class ServoThread(threading.Thread):
         pwm_relaxed: list[bool],
         max_seconds: float = 6.0,
     ) -> None:
-        """Calmly glide both Pan and Tilt servos back to idle/center (~18 deg/s) before cutting PWM."""
+        """Calmly glide both Pan and Tilt servos back to idle/center (<= 32 deg/s via S-curve) before cutting PWM."""
         if (
             abs(pan_pid.angle - self.args.pan_center) <= 0.8
             and abs(tilt_pid.angle - self.args.tilt_center) <= 0.8

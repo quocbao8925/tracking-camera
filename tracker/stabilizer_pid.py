@@ -110,7 +110,7 @@ class PinholeCameraModel:
         self.width = float(width)
         self.height = float(height)
         self.cx = 0.5 * self.width
-        # Framing eye-line slightly above vertical center (0.44H) gives natural broadcast headroom
+        # Vertical framing center controlled by framing_y_ratio (default 0.50H in app.py; e.g., 0.44H for headroom)
         self.cy = float(framing_y_ratio) * self.height
         self.hfov_deg = float(hfov_deg)
         self.vfov_deg = float(vfov_deg)

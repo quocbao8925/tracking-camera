@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import threading
 import time
@@ -25,6 +27,10 @@ class CameraCaptureThread(threading.Thread):
         backend: str = "auto",
         fov_mode: str = "natural",
         pin_cores: bool = True,
+        camera_index: int = 0,
+        video_source: str | None = None,
+        mirror: bool = False,
+        camera_exposure: float | None = None,
     ) -> None:
         super().__init__(name="camera-capture", daemon=True)
         self.slot = slot
@@ -36,11 +42,18 @@ class CameraCaptureThread(threading.Thread):
         self.fov_mode = fov_mode
         self._fov_req = fov_mode
         self.pin_cores = pin_cores
+        self.camera_index = int(camera_index)
+        self.video_source = video_source
+        self.mirror = bool(mirror)
+        self.camera_exposure = camera_exposure
         self.active_backend = "init"
         self.error: Exception | None = None
 
     def run(self) -> None:
         pin_current_thread({0}, "camera-capture", self.pin_cores)
+        if self.backend_pref == "opencv" or self.video_source:
+            self._run_opencv()
+            return
         if self.backend_pref in ("auto", "picamera2"):
             try:
                 from libcamera import Transform, controls  # type: ignore[import-not-found]
@@ -53,7 +66,13 @@ class CameraCaptureThread(threading.Thread):
                     self.error = exc
                     self.slot.close()
                     return
-                print(f"[Camera] Picamera2 unavailable ({exc}); falling back to rpicam-vid.", flush=True)
+                if shutil.which("rpicam-vid"):
+                    print(f"[Camera] Picamera2 unavailable ({exc}); falling back to rpicam-vid.", flush=True)
+                    self._run_rpicam_vid()
+                    return
+                print(f"[Camera] Picamera2 & rpicam-vid unavailable ({exc}); using OpenCV backend.", flush=True)
+                self._run_opencv()
+                return
         self._run_rpicam_vid()
 
     def request_fov(self, mode: str) -> bool:
@@ -162,10 +181,18 @@ class CameraCaptureThread(threading.Thread):
                 exp_us = float(meta.get("ExposureTime", 15000.0))
                 lux = float(meta.get("Lux", 80.0))
                 if sensor_ns is not None:
-                    sensor_s = sensor_ns * 1e-9
-                    if sensor_to_mono_offset is None:
-                        sensor_to_mono_offset = now_mono - sensor_s
-                    t_cap = sensor_s + sensor_to_mono_offset - 0.5 * exp_us * 1e-6
+                    cur_sensor_ns = int(sensor_ns)
+
+                    t_cap = None
+                    if hasattr(time, "CLOCK_BOOTTIME"):
+                        readout_s = (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - cur_sensor_ns) * 1e-9
+                        if -0.005 <= readout_s <= 0.50:
+                            t_cap = now_mono - max(0.0, readout_s) - 0.5 * exp_us * 1e-6
+                    if t_cap is None:
+                        sensor_s = cur_sensor_ns * 1e-9
+                        if sensor_to_mono_offset is None:
+                            sensor_to_mono_offset = now_mono - sensor_s
+                        t_cap = sensor_s + sensor_to_mono_offset - 0.5 * exp_us * 1e-6
                 else:
                     t_cap = now_mono - 0.012
 
@@ -241,3 +268,106 @@ class CameraCaptureThread(threading.Thread):
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+    def _run_opencv(self) -> None:
+        cap = None
+        try:
+            if self.video_source:
+                cap = cv2.VideoCapture(str(self.video_source))
+                src_label = f"opencv-file({self.video_source})"
+            else:
+                if os.name == "nt":
+                    cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+                    if not cap.isOpened():
+                        cap.release()
+                        cap = cv2.VideoCapture(self.camera_index)
+                    src_label = f"opencv-dshow({self.camera_index})"
+                else:
+                    cap = cv2.VideoCapture(self.camera_index)
+                    src_label = f"opencv-v4l2({self.camera_index})"
+                # Set MJPG FOURCC BEFORE width/height/fps so DirectShow/UVC honors 30/60 FPS HD streams!
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
+                cap.set(cv2.CAP_PROP_FPS, float(self.fps))
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            lowlight_lut_enabled = False
+            cur_exp = -6.0
+            lut_table: np.ndarray | None = None
+            if not self.video_source and os.name == "nt":
+                # Keep hardware UVC GAIN=0 so sensor ISP never washes out color saturation
+                cap.set(cv2.CAP_PROP_GAIN, 0.0)
+                if self.camera_exposure is not None:
+                    cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+                    cap.set(cv2.CAP_PROP_EXPOSURE, float(self.camera_exposure))
+                elif self.fps >= 25:
+                    # Fast base shutter (-6.0) avoids DSHOW 19 FPS stall; adapts to both bright & dim rooms
+                    cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+                    cap.set(cv2.CAP_PROP_EXPOSURE, cur_exp)
+                    lowlight_lut_enabled = True
+
+            if cap is None or not cap.isOpened():
+                raise RuntimeError(f"Unable to open OpenCV video source ({self.video_source or self.camera_index})")
+
+            act_w = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH))) or self.width
+            act_h = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) or self.height
+            act_fps = float(cap.get(cv2.CAP_PROP_FPS) or self.fps)
+            self.active_backend = f"{src_label}:{act_w}x{act_h}@{act_fps:.0f}->lores:{self.lores_w}x{self.lores_h}"
+            print(f"[Camera] Started {self.active_backend} (mirror={int(self.mirror)})", flush=True)
+
+            seq = 0
+            file_frame_dt = (1.0 / max(1.0, float(self.fps))) if self.video_source else 0.0
+            next_file_t = time.monotonic()
+            x_ramp = np.arange(256, dtype=np.float32)
+            while not self.slot.stop.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if self.video_source:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        continue
+                    raise RuntimeError("OpenCV camera failed to read frame")
+
+                if self.mirror:
+                    frame = cv2.flip(frame, 1)
+                if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                    main_bgr = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+                elif not frame.flags["C_CONTIGUOUS"]:
+                    main_bgr = np.ascontiguousarray(frame)
+                else:
+                    main_bgr = frame
+
+                if lowlight_lut_enabled:
+                    if seq % 15 == 1:
+                        raw_luma = float(main_bgr[::16, ::16, 1].mean())
+                        if raw_luma > 185.0 and cur_exp > -9.0:
+                            cur_exp = max(-9.0, cur_exp - 1.0)
+                            cap.set(cv2.CAP_PROP_EXPOSURE, cur_exp)
+                            lut_table = None
+                        elif raw_luma >= 72.0:
+                            lut_table = None
+                            if raw_luma < 120.0 and cur_exp < -6.0:
+                                cur_exp = min(-6.0, cur_exp + 1.0)
+                                cap.set(cv2.CAP_PROP_EXPOSURE, cur_exp)
+                        elif raw_luma < 68.0:
+                            gain_mul = min(2.15, max(1.15, 82.0 / max(28.0, raw_luma)))
+                            lut_table = np.clip((x_ramp - 14.0) * gain_mul + 8.0, 0.0, 255.0).astype(np.uint8)
+                    if lut_table is not None:
+                        main_bgr = cv2.LUT(main_bgr, lut_table)
+
+                lores_bgr = cv2.resize(main_bgr, (self.lores_w, self.lores_h), interpolation=cv2.INTER_LINEAR)
+                seq += 1
+                self.slot.put((seq, time.monotonic() - 0.012, main_bgr, lores_bgr, 80.0, self.fov_mode))
+
+                if file_frame_dt > 0.0:
+                    next_file_t += file_frame_dt
+                    rem = next_file_t - time.monotonic()
+                    if rem > 0.0:
+                        time.sleep(min(0.05, rem))
+        except Exception as exc:
+            if not self.slot.stop.is_set():
+                self.error = exc
+                self.slot.close()
+        finally:
+            if cap is not None:
+                cap.release()

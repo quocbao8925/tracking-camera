@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import os
+import signal
 import threading
 import time
+from multiprocessing import shared_memory
 from pathlib import Path
 
 import cv2
@@ -169,6 +173,7 @@ class DetectorWorkerThread(threading.Thread):
         self.ready = threading.Event()
         self.in_hw = (320, 576)
         self.busy = False
+        self.is_gil_free = False
         self.clahe_active = False
         self.error: Exception | None = None
 
@@ -269,6 +274,330 @@ class DetectorWorkerThread(threading.Thread):
             self.stop.set()
             with self._res_cond:
                 self._res_cond.notify_all()
+
+
+def _detector_process_main(
+    shm_name: str,
+    slot_bytes: int,
+    model_dir_str: str,
+    threads: int,
+    conf: float,
+    nms_iou: float,
+    out_w: int,
+    out_h: int,
+    enable_clahe: bool,
+    pin_cores: bool,
+    req_recv,
+    res_send,
+    child_reading_slot,
+    stop_ev,
+) -> None:
+    """Isolated NCNN child process entry point (eliminates Python GIL contention with Core 0/1)."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    cores = {2, 3} if threads <= 2 else {1, 2, 3} if threads == 3 else {0, 1, 2, 3}
+    pin_current_thread(cores, "detector-worker", pin_cores)
+    shm: shared_memory.SharedMemory | None = None
+    try:
+        shm = shared_memory.SharedMemory(name=shm_name)
+        detector = YoloNcnnFast(model_dir_str, threads, conf, nms_iou, enable_clahe=enable_clahe)
+        dummy = np.full((detector.in_h, detector.in_w, 3), 114, dtype=np.uint8)
+        detector.detect(dummy, out_w, out_h)
+        res_send.send(("READY", int(detector.in_h), int(detector.in_w)))
+
+        last_full_dets: list[tuple[list[float], float]] = []
+        while not stop_ev.is_set():
+            if not req_recv.poll(0.25):
+                continue
+            msg = req_recv.recv()
+            while req_recv.poll():
+                nxt = req_recv.recv()
+                if nxt is None:
+                    msg = None
+                    break
+                msg = nxt
+            if msg is None or stop_ev.is_set():
+                break
+
+            slot_idx, frame_seq, t_cap, sh, sw, lux, fovea_rect = msg
+            child_reading_slot.value = int(slot_idx)
+            src_view = np.ndarray(
+                (int(sh), int(sw), 3),
+                dtype=np.uint8,
+                buffer=shm.buf,
+                offset=int(slot_idx) * int(slot_bytes),
+            )
+
+            t0 = time.perf_counter()
+            if fovea_rect is not None:
+                x0, y0, cw, ch = fovea_rect
+                crop_dets = detector.detect(src_view, int(cw), int(ch), lux=float(lux), offset_xy=(float(x0), float(y0)))
+                outside = [
+                    (b, s)
+                    for b, s in last_full_dets
+                    if (b[0] + 0.5 * b[2] < x0 + 20)
+                    or (b[0] + 0.5 * b[2] > x0 + cw - 20)
+                    or (b[1] + 0.5 * b[3] < y0 + 20)
+                    or (b[1] + 0.5 * b[3] > y0 + ch - 20)
+                ]
+                dets = crop_dets + outside
+                used_fovea = True
+            else:
+                dets = detector.detect(src_view, out_w, out_h, lux=float(lux))
+                last_full_dets = dets
+                used_fovea = False
+
+            child_reading_slot.value = -1
+            det_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                res_send.send(("RES", int(frame_seq), float(t_cap), dets, float(det_ms), used_fovea, bool(detector.clahe_active)))
+            except (BrokenPipeError, EOFError, OSError):
+                break
+    except Exception as exc:
+        try:
+            res_send.send(("ERR", str(exc)))
+        except Exception:
+            pass
+    finally:
+        child_reading_slot.value = -1
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+        for conn in (req_recv, res_send):
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+class DetectorWorkerProcess:
+    """GIL-free NCNN worker process using triple-buffered SharedMemory for tear-free zero-queue inference."""
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        threads: int,
+        conf: float,
+        nms_iou: float,
+        out_w: int,
+        out_h: int,
+        enable_clahe: bool,
+        stop: threading.Event,
+        pin_cores: bool = True,
+    ) -> None:
+        self.model_dir = Path(model_dir)
+        self.threads = int(threads)
+        self.conf = float(conf)
+        self.nms_iou = float(nms_iou)
+        self.out_w = int(out_w)
+        self.out_h = int(out_h)
+        self.enable_clahe = bool(enable_clahe)
+        self.stop = stop
+        self.pin_cores = bool(pin_cores)
+
+        self.in_hw = parse_model_imgsz(self.model_dir, default_hw=(320, 576))
+        self._slot_bytes = max(int(self.in_hw[0]) * int(self.in_hw[1]) * 3, int(self.out_h) * int(self.out_w) * 3)
+        self._ctx = multiprocessing.get_context("spawn")
+        self._shm = shared_memory.SharedMemory(create=True, size=3 * self._slot_bytes)
+        self._req_recv, self._req_send = self._ctx.Pipe(duplex=False)
+        self._res_recv, self._res_send = self._ctx.Pipe(duplex=False)
+        self._child_reading_slot = self._ctx.Value("i", -1)
+        self._proc_stop = self._ctx.Event()
+        self._proc = None
+
+        self._latest_sent_slot = -1
+        self._last_submitted_seq = 0
+        self._last_done_seq = 0
+        self._res_item: tuple | None = None
+        self._res_seq = 0
+
+        self.ready = threading.Event()
+        self.busy = False
+        self.is_gil_free = True
+        self.clahe_active = False
+        self.error: Exception | None = None
+        self._closed = False
+
+    def start(self) -> None:
+        affinity_str = "2 3" if self.threads <= 2 else ("1 2 3" if self.threads == 3 else "0 1 2 3")
+        saved_env = {k: os.environ.get(k) for k in ("OMP_DYNAMIC", "OMP_PROC_BIND", "GOMP_CPU_AFFINITY")}
+        try:
+            os.environ["OMP_DYNAMIC"] = "FALSE"
+            os.environ["OMP_PROC_BIND"] = "true"
+            os.environ["GOMP_CPU_AFFINITY"] = affinity_str
+            self._proc = self._ctx.Process(
+                target=_detector_process_main,
+                args=(
+                    self._shm.name,
+                    self._slot_bytes,
+                    str(self.model_dir),
+                    self.threads,
+                    self.conf,
+                    self.nms_iou,
+                    self.out_w,
+                    self.out_h,
+                    self.enable_clahe,
+                    self.pin_cores,
+                    self._req_recv,
+                    self._res_send,
+                    self._child_reading_slot,
+                    self._proc_stop,
+                ),
+                name="detector-process",
+                daemon=True,
+            )
+            self._proc.start()
+        finally:
+            for k, val in saved_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+            # Close child-side ends in parent so EOF propagates cleanly
+            for conn in (self._req_recv, self._res_send):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=self._wait_ready_once, name="det-proc-ready", daemon=True).start()
+
+    def _wait_ready_once(self) -> None:
+        try:
+            if self._res_recv.poll(12.0):
+                msg = self._res_recv.recv()
+                if msg and msg[0] == "READY":
+                    self.in_hw = (int(msg[1]), int(msg[2]))
+                elif msg and msg[0] == "ERR":
+                    self.error = RuntimeError(msg[1])
+                    self.stop.set()
+            else:
+                self.error = TimeoutError("DetectorWorkerProcess failed to become ready within 12s")
+                self.stop.set()
+        except Exception as exc:
+            self.error = exc
+            self.stop.set()
+        finally:
+            self.ready.set()
+
+    def submit(
+        self,
+        frame_seq: int,
+        t_cap: float,
+        lores_bgr: np.ndarray,
+        main_bgr: np.ndarray,
+        lux: float = 80.0,
+        fovea_xy: tuple[float, float] | None = None,
+    ) -> int:
+        if self._closed or self.stop.is_set():
+            return self._last_submitted_seq
+
+        in_h, in_w = int(self.in_hw[0]), int(self.in_hw[1])
+        if fovea_xy is not None and main_bgr.shape[1] > in_w and main_bgr.shape[0] > in_h:
+            cw, ch = in_w, in_h
+            fx, fy = fovea_xy
+            x0 = max(0, min(self.out_w - cw, int(round(fx - 0.5 * cw))))
+            y0 = max(0, min(self.out_h - ch, int(round(fy - 0.5 * ch))))
+            src_arr = main_bgr[y0 : y0 + ch, x0 : x0 + cw]
+            fovea_rect: tuple[int, int, int, int] | None = (x0, y0, cw, ch)
+        else:
+            src_arr = lores_bgr
+            fovea_rect = None
+
+        sh, sw = int(src_arr.shape[0]), int(src_arr.shape[1])
+        if sh * sw * 3 > self._slot_bytes:
+            raise ValueError(f"Frame {sw}x{sh} exceeds shared slot size {self._slot_bytes} bytes")
+
+        busy_slot = int(self._child_reading_slot.value)
+        write_slot = 0 if (0 != busy_slot and 0 != self._latest_sent_slot) else (1 if (1 != busy_slot and 1 != self._latest_sent_slot) else 2)
+        dst_view = np.ndarray((sh, sw, 3), dtype=np.uint8, buffer=self._shm.buf, offset=write_slot * self._slot_bytes)
+        dst_view[...] = src_arr
+
+        self._latest_sent_slot = write_slot
+        self._last_submitted_seq = int(frame_seq)
+        self.busy = True
+        try:
+            self._req_send.send((write_slot, int(frame_seq), float(t_cap), sh, sw, float(lux), fovea_rect))
+        except (BrokenPipeError, OSError):
+            pass
+        return self._last_submitted_seq
+
+    def _drain_results(self) -> None:
+        if self._closed:
+            return
+        try:
+            while self._res_recv.poll():
+                msg = self._res_recv.recv()
+                if not msg:
+                    continue
+                tag = msg[0]
+                if tag == "RES":
+                    _, frame_seq, t_cap, dets, det_ms, used_fovea, clahe_active = msg
+                    self._res_item = (int(frame_seq), float(t_cap), dets, float(det_ms), bool(used_fovea))
+                    self._res_seq += 1
+                    self.clahe_active = bool(clahe_active)
+                    self._last_done_seq = int(frame_seq)
+                elif tag == "ERR":
+                    self.error = RuntimeError(msg[1])
+                    self.stop.set()
+            self.busy = self._last_submitted_seq > self._last_done_seq
+        except (EOFError, BrokenPipeError, OSError):
+            pass
+
+    def poll_result(self, last_res_seq: int):
+        self._drain_results()
+        if self._res_seq != last_res_seq and self._res_item is not None:
+            return self._res_seq, self._res_item
+        return last_res_seq, None
+
+    def wait_result(self, last_res_seq: int, timeout: float = 0.012):
+        seq, item = self.poll_result(last_res_seq)
+        if item is not None:
+            return seq, item
+        try:
+            if self._res_recv.poll(timeout):
+                return self.poll_result(last_res_seq)
+        except (EOFError, BrokenPipeError, OSError):
+            pass
+        return last_res_seq, None
+
+    def close(self) -> None:
+        self.join(timeout=3.0)
+
+    def join(self, timeout: float | None = 3.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._proc_stop.set()
+        try:
+            self._req_send.send(None)
+        except Exception:
+            pass
+        if self._proc is not None:
+            try:
+                self._proc.join(timeout=timeout if timeout is not None else 3.0)
+                if self._proc.is_alive():
+                    self._proc.terminate()
+                    self._proc.join(timeout=1.5)
+                    if self._proc.is_alive():
+                        self._proc.kill()
+                        self._proc.join(timeout=1.0)
+            except Exception:
+                pass
+        for conn in (self._req_send, self._res_recv):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            self._shm.close()
+        except Exception:
+            pass
+        try:
+            self._shm.unlink()
+        except Exception:
+            pass
 
 
 def select_fovea_target(

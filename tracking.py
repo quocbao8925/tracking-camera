@@ -16,10 +16,13 @@ if "/usr/lib/python3/dist-packages" not in sys.path and os.path.isdir("/usr/lib/
 
 from pipeline import (
     CameraCaptureThread,
+    DetectorWorkerProcess,
     DetectorWorkerThread,
     LatestSlot,
     MjpegStream,
     Pca9685,
+    SemanticSnapshot,
+    SemanticWorkerThread,
     ServoPoseHistory,
     ServoThread,
     YoloNcnnFast,
@@ -34,10 +37,13 @@ from pipeline import (
 
 __all__ = [
     "CameraCaptureThread",
+    "DetectorWorkerProcess",
     "DetectorWorkerThread",
     "LatestSlot",
     "MjpegStream",
     "Pca9685",
+    "SemanticSnapshot",
+    "SemanticWorkerThread",
     "ServoPoseHistory",
     "ServoThread",
     "YoloNcnnFast",

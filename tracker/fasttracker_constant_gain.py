@@ -361,6 +361,7 @@ class SpeakerFastTracker:
         active_occ_to_lost_thresh=10,
         recent_occ_grace_period=40,
         frame_center=None,
+        frame_size=None,
         kf_mode="standard",     # "standard" (full KF) | "constant_gain" (steady-state KF)
         multi_target=False,     # True -> track & output all confirmed people with smooth group weights
         coast_hold_frames=6,    # Hold group_weight across brief (~0.3s) missed detections before smooth fade-out
@@ -374,6 +375,12 @@ class SpeakerFastTracker:
         self.new_track_thresh = new_track_thresh
         self.min_hits = min_hits
         self.frame_center = frame_center
+        if frame_size is not None:
+            self.frame_size = (float(frame_size[0]), float(frame_size[1]))
+        elif frame_center is not None:
+            self.frame_size = (2.0 * float(frame_center[0]), 2.0 * float(frame_center[1]))
+        else:
+            self.frame_size = None
 
         # FastTracker Hyperparameters
         self.init_iou_suppress = init_iou_suppress
@@ -386,8 +393,76 @@ class SpeakerFastTracker:
         self.next_id = 1
         self.tracks = []
         self.locked_id = None
+        self.reid_enrolled = False
+        self.enrolled_speaker_id = None
         if self.kf_mode == "constant_gain" and frame_center is not None:
             configure_height_buckets(frame_center[1] * 2.0)
+
+    def get_active_track_boxes(self) -> list[tuple[int, list[float], float, bool]]:
+        """Return (track_id, [x1, y1, x2, y2], score, lost_or_occluded) for active confirmed/tentative tracks."""
+        return [
+            (
+                int(t.track_id),
+                [float(t.bbox[0]), float(t.bbox[1]), float(t.bbox[2]), float(t.bbox[3])],
+                float(t.score),
+                bool(t.is_lost or t.is_occluded or t.time_since_update > 0),
+            )
+            for t in self.tracks
+            if t.hits >= 1
+        ]
+
+    def set_speaker_lock(self, track_id: int, reid_enrolled: bool = True) -> None:
+        """Switch at runtime into single-speaker lock on `track_id` (optionally guarded by Re-ID)."""
+        self.multi_target = False
+        self.min_hits = 2
+        self.locked_id = int(track_id)
+        self.reid_enrolled = bool(reid_enrolled)
+        self.enrolled_speaker_id = int(track_id) if reid_enrolled else None
+        for t in self.tracks:
+            t.group_weight = 1.0 if int(t.track_id) == self.locked_id else 0.0
+        print(f"[FastTracker] Mode -> SPEAKER LOCK (ID {self.locked_id}, reid={self.reid_enrolled})", flush=True)
+
+    def set_group_mode(self) -> None:
+        """Switch at runtime into smooth GROUP framing mode (75% Chebyshev + 25% Centroid)."""
+        self.multi_target = True
+        self.locked_id = None
+        self.min_hits = 3
+        self.reid_enrolled = False
+        self.enrolled_speaker_id = None
+        for t in self.tracks:
+            if t.hits >= 2:
+                t.group_weight = max(float(t.group_weight), 0.35)
+        print("[FastTracker] Mode -> GROUP FRAMING (75% Chebyshev + 25% Centroid)", flush=True)
+
+    def apply_reid_lock(self, track_id: int) -> int | None:
+        """Assign speaker lock to Re-ID verified track, restoring canonical enrolled ID if active."""
+        if self.multi_target:
+            return None
+        cand = self._get_track_by_id(track_id)
+        if cand is None:
+            return None
+        if self.enrolled_speaker_id is not None and int(cand.track_id) != self.enrolled_speaker_id:
+            existing = self._get_track_by_id(self.enrolled_speaker_id)
+            if existing is not None and existing is not cand:
+                if existing.is_lost or existing.time_since_update > 0:
+                    self.tracks = [t for t in self.tracks if t is not existing]
+                else:
+                    while self._get_track_by_id(self.next_id) is not None or self.next_id == self.enrolled_speaker_id:
+                        self.next_id += 1
+                    existing.track_id = self.next_id
+                    self.next_id += 1
+            cand.track_id = self.enrolled_speaker_id
+        self.locked_id = int(cand.track_id)
+        print(f"[FastTracker] Re-ID confirmed lock onto Canonical ID {self.locked_id} (from {track_id})", flush=True)
+        return self.locked_id
+
+    def release_reid_lock(self) -> None:
+        """Release current locked_id into SPEAKER-SEARCH [ReID] while keeping Re-ID enrollment active."""
+        if self.multi_target:
+            return
+        if self.locked_id is not None:
+            print(f"[FastTracker] Re-ID released impostor/invalid lock (old ID {self.locked_id}) -> SEARCHING", flush=True)
+        self.locked_id = None
 
     def compensate_ego_motion(self, dx: float, dy: float) -> None:
         """Shift all tracked targets in image space to cancel known servo pan/tilt rotation."""
@@ -495,6 +570,18 @@ class SpeakerFastTracker:
                 trk.update(det["bbox"], det["score"])
                 matched_tracks.append(trk)
 
+        # 4c. Stage-2.6 Confirmed-Track Proximity Fallback (prevents ID split during rapid close-up swaying)
+        confirmed_prox = [t for t in unmatched_tracks_2 if t.hits >= self.min_hits]
+        matched_prox, _, _ = self._associate_confirmed_proximity(confirmed_prox, unmatched_high)
+        if matched_prox:
+            prox_det_ids = {id(det) for _, det in matched_prox}
+            unmatched_high = [d for d in unmatched_high if id(d) not in prox_det_ids]
+            prox_trk_ids = {trk.track_id for trk, _ in matched_prox}
+            unmatched_tracks_2 = [t for t in unmatched_tracks_2 if t.track_id not in prox_trk_ids]
+            for trk, det in matched_prox:
+                trk.update(det["bbox"], det["score"])
+                matched_tracks.append(trk)
+
         # 5. FastTracker Occlusion Detection & Anti-Drift Dampening
         for trk in unmatched_tracks_2:
             trk.not_matched += 1
@@ -536,15 +623,33 @@ class SpeakerFastTracker:
             if det["score"] < self.new_track_thresh:
                 continue
 
-            # Compute maximum IoU with any existing active track
-            max_iou = 0.0
+            db = det["bbox"]
+            suppressed = False
             for act in active_now:
-                max_iou = max(max_iou, get_iou(det["bbox"], act.bbox))
-                if max_iou >= self.init_iou_suppress:
+                ab = act.bbox
+                if get_iou(db, ab) >= self.init_iou_suppress:
+                    suppressed = True
                     break
+                contain_c, c_det_area, c_act_area = self._clipped_containment(db, ab)
+                if c_det_area < 0.65 * c_act_area and contain_c >= 0.72:
+                    suppressed = True
+                    break
+                # Filter weak limb / raised-arm / shoulder-lobe detections attached to an established track
+                if act.hits >= self.min_hits and det["score"] < 0.58 and c_det_area < 0.50 * c_act_area:
+                    if contain_c >= 0.58:
+                        suppressed = True
+                        break
+                    ah = max(1.0, float(ab[3] - ab[1]))
+                    dw = max(1.0, float(db[2] - db[0]))
+                    dh = max(1.0, float(db[3] - db[1]))
+                    h_ov = max(0.0, min(float(db[2]), float(ab[2])) - max(float(db[0]), float(ab[0]))) / dw
+                    v_ov = max(0.0, min(float(db[3]), float(ab[3])) - max(float(db[1]), float(ab[1]))) / dh
+                    if float(db[1]) >= float(ab[1]) + 0.22 * ah and h_ov >= 0.32 and v_ov >= 0.55:
+                        suppressed = True
+                        break
 
-            # Only spawn new track if it does NOT duplicate an existing active track
-            if max_iou < self.init_iou_suppress:
+            # Only spawn new track if it does NOT duplicate or nest/attach inside an existing active track
+            if not suppressed:
                 new_track = FastTrack(self.next_id, det["bbox"], det["score"], kf_mode=self.kf_mode)
                 self.tracks.append(new_track)
                 active_now.append(new_track)
@@ -585,6 +690,27 @@ class SpeakerFastTracker:
             self._update_group_weights(is_predict_only=True)
         return self._get_tracking_outputs()
 
+    def _clipped_containment(self, small_box, big_box) -> tuple[float, float, float]:
+        """Return (containment_ratio, clipped_small_area, clipped_big_area) clamped to visible frame bounds."""
+        sx1, sy1, sx2, sy2 = float(small_box[0]), float(small_box[1]), float(small_box[2]), float(small_box[3])
+        bx1, by1, bx2, by2 = float(big_box[0]), float(big_box[1]), float(big_box[2]), float(big_box[3])
+        if self.frame_size is not None:
+            fw, fh = self.frame_size
+            sx1 = max(0.0, min(fw, sx1))
+            sy1 = max(0.0, min(fh, sy1))
+            sx2 = max(0.0, min(fw, sx2))
+            sy2 = max(0.0, min(fh, sy2))
+            bx1 = max(0.0, min(fw, bx1))
+            by1 = max(0.0, min(fh, by1))
+            bx2 = max(0.0, min(fw, bx2))
+            by2 = max(0.0, min(fh, by2))
+        s_area = max(1.0, max(0.0, sx2 - sx1) * max(0.0, sy2 - sy1))
+        b_area = max(1.0, max(0.0, bx2 - bx1) * max(0.0, by2 - by1))
+        ix1, iy1 = max(sx1, bx1), max(sy1, by1)
+        ix2, iy2 = min(sx2, bx2), min(sy2, by2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        return inter / s_area, s_area, b_area
+
     def _deduplicate_overlapping_tracks(self):
         """Prevent a single person from holding two overlapping active tracks (two yellow dots)."""
         if len(self.tracks) <= 1:
@@ -606,8 +732,15 @@ class SpeakerFastTracker:
                 pw = max(1.0, pb[2] - pb[0])
                 pcx = 0.5 * (pb[0] + pb[2])
                 iou = get_iou(cb, pb)
-                # Same person split/duplicate if high IoU or horizontally aligned & nested vertically
+                # Same person split/duplicate if high IoU, clipped nested sub-box, or aligned vertical overlap
                 if iou >= 0.52:
+                    duplicate = True
+                    break
+                contain_c, c_area, p_area = self._clipped_containment(cb, pb)
+                if prev.hits >= cand.hits and (
+                    (c_area < 0.60 * p_area and contain_c >= 0.72)
+                    or ((cand.is_lost or cand.score < 0.55) and c_area < 0.55 * p_area and contain_c >= 0.55)
+                ):
                     duplicate = True
                     break
                 if abs(ccx - pcx) <= 0.35 * min(cw, pw):
@@ -669,6 +802,60 @@ class SpeakerFastTracker:
             if max_iou < iou_threshold:
                 break
 
+            matched_pairs.append((tracks[best_i], detections[best_j]))
+            unmatched_tracks.remove(best_i)
+            unmatched_dets.remove(best_j)
+
+        return (
+            matched_pairs,
+            [tracks[i] for i in unmatched_tracks],
+            [detections[j] for j in unmatched_dets],
+        )
+
+    def _associate_confirmed_proximity(self, tracks, detections):
+        """Associate already-confirmed tracks with high-conf detections during rapid close-up motion."""
+        if len(tracks) == 0 or len(detections) == 0:
+            return [], list(tracks), list(detections)
+
+        score_matrix = np.full((len(tracks), len(detections)), -99.0, dtype=np.float64)
+        for i, trk in enumerate(tracks):
+            tb = trk.bbox
+            tw = max(1.0, float(tb[2] - tb[0]))
+            th = max(1.0, float(tb[3] - tb[1]))
+            tcx = 0.5 * (float(tb[0]) + float(tb[2]))
+            tcy = 0.5 * (float(tb[1]) + float(tb[3]))
+            for j, det in enumerate(detections):
+                db = det["bbox"]
+                dw = max(1.0, float(db[2] - db[0]))
+                dh = max(1.0, float(db[3] - db[1]))
+                dcx = 0.5 * (float(db[0]) + float(db[2]))
+                dcy = 0.5 * (float(db[1]) + float(db[3]))
+
+                if dw < 0.50 * tw or dw > 2.0 * tw or dh < 0.50 * th or dh > 2.0 * th:
+                    continue
+                if abs(dcx - tcx) > 0.55 * max(tw, dw) or abs(float(db[1]) - float(tb[1])) > 0.35 * max(th, dh):
+                    continue
+                iou = get_iou(tb, db)
+                t_in_d = db[0] <= tcx <= db[2] and db[1] <= tcy <= db[3]
+                d_in_t = tb[0] <= dcx <= tb[2] and tb[1] <= dcy <= tb[3]
+                if iou < 0.12 and not (t_in_d or d_in_t):
+                    continue
+                norm_dist = np.hypot(dcx - tcx, float(db[1]) - float(tb[1])) / max(tw, th, 1.0)
+                score_matrix[i, j] = iou - 0.5 * norm_dist
+
+        matched_pairs = []
+        unmatched_tracks = set(range(len(tracks)))
+        unmatched_dets = set(range(len(detections)))
+        while unmatched_tracks and unmatched_dets:
+            best_val = -1.0
+            best_i, best_j = -1, -1
+            for i in unmatched_tracks:
+                for j in unmatched_dets:
+                    if score_matrix[i, j] > best_val:
+                        best_val = score_matrix[i, j]
+                        best_i, best_j = i, j
+            if best_val <= -1.0:
+                break
             matched_pairs.append((tracks[best_i], detections[best_j]))
             unmatched_tracks.remove(best_i)
             unmatched_dets.remove(best_j)
@@ -766,6 +953,8 @@ class SpeakerFastTracker:
             return dist - area_bonus - 30.0 * float(trk.score)
 
         if self.locked_id is None:
+            if self.reid_enrolled:
+                return  # Hold lock empty until Semantic Re-ID verifies the enrolled speaker
             confirmed = [t for t in active_tracks if t.hits >= self.min_hits]
             if len(confirmed) > 0:
                 best_track = min(confirmed, key=_lock_cost)
@@ -776,6 +965,9 @@ class SpeakerFastTracker:
         locked_track = self._get_track_by_id(self.locked_id)
         if locked_track is None:
             self.locked_id = None
+            if self.reid_enrolled:
+                print("[FastTracker] Enrolled speaker track expired -> SEARCHING-REID", flush=True)
+                return
             print("[FastTracker] Lost track expired. Resetting speaker lock.", flush=True)
             confirmed = [t for t in active_tracks if t.hits >= self.min_hits]
             if confirmed:
@@ -783,6 +975,9 @@ class SpeakerFastTracker:
                 self.locked_id = best_track.track_id
                 print(f"[FastTracker] Speaker re-locked onto Target ID {self.locked_id}", flush=True)
             return
+
+        if self.reid_enrolled:
+            return  # Do not blind spatial-jump when Re-ID identity protection is active
 
         # Fast spatial recovery if locked speaker re-emerged after prolonged occlusion outside KF gate
         if locked_track.is_lost and locked_track.time_since_update >= 6 and not locked_track.is_occluded:

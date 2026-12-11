@@ -2,14 +2,14 @@
 # ============================================================================
 #  YOLO26 RPi5 Active Tracking - full pipeline launcher
 #  Usage:
-#    ./start_tracking.sh            -> restart in background (log: run.log)
-#    ./start_tracking.sh fg         -> run in foreground (Ctrl+C to stop)
-#    ./start_tracking.sh stop       -> stop the running pipeline
-#  Override any setting inline, e.g.:  FPS=30 FOV=wide ./start_tracking.sh
+#    ./tracking.sh            -> restart in background (log: run.log)
+#    ./tracking.sh fg         -> run in foreground (Ctrl+C to stop)
+#    ./tracking.sh stop       -> stop the running pipeline
+#  Override any setting inline, e.g.:  FPS=30 FOV=wide ./tracking.sh
 # ============================================================================
 
 # ---------------- EDIT SETTINGS HERE ----------------
-FPS="${FPS:-40}"                 # Max camera + tracking FPS (natural: up to ~120, wide: max 56)
+FPS="${FPS:-56}"                 # Max camera + tracking FPS (natural: up to ~120, wide: max 56)
 STREAM_FPS="${STREAM_FPS:-24}"   # Max FPS of the web MJPEG stream (lower = cooler CPU)
 FOV="${FOV:-natural}"            # natural (~80 deg) | wide (~120 deg); also switchable in web UI
 MODEL="${MODEL:-model_occ_320x576}"
@@ -23,18 +23,18 @@ PY=/home/pi/ai_env/bin/python
 cd "$DIR" || exit 1
 
 stop_pipeline() {
-    if pgrep -f "$DIR/run_tracking.py" >/dev/null 2>&1; then
+    if pgrep -f "$DIR/tracking.py" >/dev/null 2>&1; then
         echo "Stopping pipeline (returning servo to idle)..."
-        pkill -INT -f "$DIR/run_tracking.py" 2>/dev/null || true
+        pkill -INT -f "$DIR/tracking.py" 2>/dev/null || true
         for _ in $(seq 1 20); do
-            pgrep -f "$DIR/run_tracking.py" >/dev/null || break
+            pgrep -f "$DIR/tracking.py" >/dev/null || break
             sleep 0.5
         done
-        pkill -9 -f "$DIR/run_tracking.py" 2>/dev/null || true
+        pkill -9 -f "$DIR/tracking.py" 2>/dev/null || true
     fi
 }
 
-CMD=("$PY" -u "$DIR/run_tracking.py"
+CMD=("$PY" -u "$DIR/tracking.py"
      --model "$DIR/$MODEL"
      --enable-servo --stream --stream-port "$PORT"
      --tilt-sign "$TILT_SIGN"

@@ -30,3 +30,9 @@ model_192x320/
 model_256x416/
 model_320x320/
 model_deep_*/
+
+# Debug captures (Peace-Sign / Web UI)
+captures/
+
+# Semantic ONNX models (kept on disk, excluded from git)
+models_semantic/

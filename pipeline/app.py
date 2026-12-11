@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
+from datetime import datetime
 import math
 import os
 import signal
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 import cv2
@@ -22,10 +25,68 @@ from stabilizer_pid import OneEuroFilter, PinholeCameraModel, ServoPoseHistory
 
 from .camera import CameraCaptureThread
 from .config import parse_args
-from .detector import DetectorWorkerThread, select_fovea_target
+from .detector import DetectorWorkerProcess, DetectorWorkerThread, select_fovea_target
+from .semantic import SemanticSnapshot, SemanticWorkerThread, _bbox_iou
 from .servo import ServoThread
-from .stream import MjpegStream
+from .stream import MjpegStream, write_capture_files
 from .system import LatestSlot, parse_model_imgsz, pin_current_thread, read_cpu_temp_c
+
+
+def _step_reid_crossover_latch(
+    now_sub: float,
+    active_boxes: list[tuple[int, list[float], float, bool]],
+    locked_id: int | None,
+    overlap_armed: bool,
+    prev_live_count: int,
+    audit_pending_until: float,
+) -> tuple[bool, bool, int, float]:
+    """Track pre-occlusion proximity, overlap arming, and Merge->Split events across frames without dead-bands."""
+    live_boxes = [(tid, bx) for tid, bx, _, lost in active_boxes if not lost]
+    live_count = len(live_boxes)
+    lbox = next((bx for tid, bx, _, _ in active_boxes if tid == locked_id), None)
+    others = [(tid, bx) for tid, bx in live_boxes if tid != locked_id]
+
+    max_iou = 0.0
+    near_edge = False
+    if lbox is not None and others:
+        lw = max(1.0, float(lbox[2] - lbox[0]))
+        lh = max(1.0, float(lbox[3] - lbox[1]))
+        max_iou = max((_bbox_iou(lbox, ob) for _, ob in others), default=0.0)
+        for _, ob in others:
+            ow = max(1.0, float(ob[2] - ob[0]))
+            oh = max(1.0, float(ob[3] - ob[1]))
+            gap_x = max(0.0, float(ob[0]) - float(lbox[2]), float(lbox[0]) - float(ob[2]))
+            iv_y = max(0.0, min(float(lbox[3]), float(ob[3])) - max(float(lbox[1]), float(ob[1])))
+            if gap_x <= 0.08 * min(lw, ow) and (iv_y / max(1.0, min(lh, oh))) >= 0.50:
+                near_edge = True
+                break
+
+    if (prev_live_count >= 2 and live_count == 1) or (max_iou >= 0.15) or near_edge:
+        overlap_armed = True
+
+    separated = overlap_armed and (max_iou < 0.08) and (not near_edge) and (live_count >= 2)
+    reemerged = prev_live_count == 1 and live_count >= 2
+    if separated or reemerged:
+        overlap_armed = False
+        audit_pending_until = max(audit_pending_until, now_sub + 0.90)
+
+    reid_urgent = now_sub < audit_pending_until
+    return reid_urgent, overlap_armed, live_count, audit_pending_until
+
+
+def _sliding_window_rate(ts_q: deque[float], now: float, window_s: float = 2.0) -> float:
+    """Return event rate (Hz) over a true sliding time window, decaying cleanly on stalls."""
+    while ts_q and (now - ts_q[0]) > window_s:
+        ts_q.popleft()
+    n = len(ts_q)
+    if n >= 2:
+        span = ts_q[-1] - ts_q[0]
+        if span > 1e-3:
+            avg_dt = span / (n - 1)
+            if (now - ts_q[-1]) > 1.5 * avg_dt:
+                return (n - 1) / max(1e-3, now - ts_q[0])
+            return (n - 1) / span
+    return 0.0
 
 
 def main() -> None:
@@ -33,9 +94,9 @@ def main() -> None:
     if args.kp < 0.6:
         args.kp = max(1.5, args.kp * 6.0)
 
-    show_preview = args.show and bool(os.environ.get("DISPLAY"))
+    show_preview = args.show and (os.name == "nt" or bool(os.environ.get("DISPLAY")))
     if args.show and not show_preview:
-        print("No X display is available; continuing without OpenCV desktop preview.", flush=True)
+        print("No display is available; continuing without OpenCV desktop preview.", flush=True)
 
     cv2.setNumThreads(1)
     pin_current_thread({1}, "main-tracker", args.pin_cores)
@@ -75,34 +136,66 @@ def main() -> None:
     euro_pan = OneEuroFilter(min_cutoff=args.euro_min_cutoff, beta=args.euro_beta, d_cutoff=2.5)
     euro_tilt = OneEuroFilter(min_cutoff=args.euro_min_cutoff, beta=args.euro_beta, d_cutoff=2.5)
 
-    is_group_mode = args.framing_mode == "group"
+    framing_mode = args.framing_mode
+    is_group_mode = framing_mode == "group"
     min_area_px = max(64, int(round(0.00025 * args.width * args.height)))
     tracker = SpeakerFastTracker(
         det_thresh=args.det_thresh,
-        new_track_thresh=max(args.det_thresh + 0.05, 0.40 if is_group_mode else 0.38),
+        new_track_thresh=max(args.det_thresh + 0.10, 0.45 if is_group_mode else 0.38),
         track_buffer=max(40, int(args.fps * 1.5)),
         min_box_area=min_area_px,
         min_hits=3 if is_group_mode else 2,
         frame_center=(cam_model.cx, cam_model.cy),
+        frame_size=(args.width, args.height),
         kf_mode="constant_gain",
         multi_target=is_group_mode,
         coast_hold_frames=8,
     )
 
-    det_worker = DetectorWorkerThread(
+    worker_cls = DetectorWorkerThread if args.in_process_detector else DetectorWorkerProcess
+    det_worker = worker_cls(
         model_path, args.ncnn_threads, args.conf, args.nms_iou,
         args.width, args.height, args.enable_clahe, stop, args.pin_cores,
     )
     det_worker.start()
     det_worker.ready.wait(timeout=12.0)
     if det_worker.error:
+        det_worker.join(timeout=2.0)
         raise det_worker.error
-    print(f"[Model] Loaded NCNN FP16 '{model_name}' input={det_worker.in_hw[1]}x{det_worker.in_hw[0]}", flush=True)
+    det_mode = "thread" if not getattr(det_worker, "is_gil_free", False) else "process-shm"
+    ai_res_str = f"{det_worker.in_hw[1]}x{det_worker.in_hw[0]}"
+    cam_res_str = f"{args.width}x{args.height}"
+    print(f"[Model] Loaded NCNN FP16 '{model_name}' input={ai_res_str} ({det_mode}, {args.ncnn_threads}T)", flush=True)
+
+    sem_worker: SemanticWorkerThread | None = None
+    sem_dir = Path(args.semantic_dir)
+    if args.enable_semantic:
+        if (sem_dir / "palm_detection_mediapipe_2023feb.onnx").is_file():
+            sem_worker = SemanticWorkerThread(
+                sem_dir, stop,
+                hold_sec=args.gesture_hold_sec,
+                capture_hold_sec=args.capture_hold_sec,
+                grace_sec=args.gesture_grace_sec,
+                cooldown_sec=args.gesture_cooldown_sec,
+                group_hand_hz=args.group_hand_hz,
+                num_threads=args.semantic_threads,
+                pin_cores=args.pin_cores,
+            )
+            sem_worker.start()
+            sem_worker.ready.wait(timeout=15.0)
+            if sem_worker.error:
+                print(f"[Semantic] Warning: disabled due to init error ({sem_worker.error})", flush=True)
+                sem_worker = None
+        else:
+            print(f"[Semantic] Models not found in {sem_dir}; continuing without gesture/Re-ID.", flush=True)
+    tracker_label = "FastTracker-CG+OSNet+SFace" if sem_worker is not None else "FastTracker-CG"
 
     frame_slot = LatestSlot()
     camera = CameraCaptureThread(
         frame_slot, args.width, args.height, (lores_w, lores_h), args.fps,
         args.camera_backend, args.fov_mode, args.pin_cores,
+        camera_index=args.camera_index, video_source=args.video_source, mirror=args.mirror,
+        camera_exposure=args.camera_exposure,
     )
     camera.start()
 
@@ -110,26 +203,46 @@ def main() -> None:
         MjpegStream(
             args.stream_host, args.stream_port, args.stream_width, args.stream_height,
             args.stream_fps, args.stream_quality, args.auto_zoom, args.max_zoom, args.show_boxes, args.pin_cores,
+            capture_dir=args.capture_dir,
         )
         if args.stream
         else None
     )
+    browser_timer: threading.Timer | None = None
     if stream:
         stream.fov_mode = active_fov
         stream.fov_toggle_cb = camera.request_fov
+        if sem_worker is not None:
+            stream.unlock_group_cb = sem_worker.request_unlock_group
         stream.start()
-        print(f"[Stream] Live HD Auto-Zoom UI: http://<pi-ip>:{args.stream_port}/", flush=True)
+        if os.name == "nt":
+            open_host = "127.0.0.1" if args.stream_host in ("0.0.0.0", "", "::") else args.stream_host
+            stream_url = f"http://{open_host}:{args.stream_port}/"
+            print(f"[Stream] Live HD Auto-Zoom UI: {stream_url} (Ctrl+C to stop)", flush=True)
+        else:
+            disp_host = "<pi-ip>" if args.stream_host in ("0.0.0.0", "", "::") else args.stream_host
+            stream_url = f"http://{disp_host}:{args.stream_port}/"
+            print(f"[Stream] Live HD Auto-Zoom UI: {stream_url}", flush=True)
+        if args.open_browser:
+            browser_timer = threading.Timer(1.0, webbrowser.open, args=(stream_url, 2))
+            browser_timer.daemon = True
+            browser_timer.start()
 
     servo = ServoThread(args, pose_history, stop) if args.enable_servo else None
     if servo:
         servo.start()
 
-    started = time.monotonic()
+    boot_t = time.monotonic()
+    started = boot_t
     last_log = started
-    win_frames = 0
+    first_frame_received = False
     total_frames = 0
     det_ms_ema = 0.0
+    pipeline_fps = 0.0
+    ai_fps = 0.0
     fovea_hits = 0
+    track_ts: deque[float] = deque()
+    ai_ts: deque[float] = deque()
 
     cam_seq = 0
     res_seq = 0
@@ -141,11 +254,30 @@ def main() -> None:
     last_locked_id: int | None = None
     cached_detections: list = []
     discard_det_before_seq = 0
+    last_sem_cmd_seq = 0
+    last_sem_reid_seq = 0
+    last_sem_audit_seq = 0
+    last_sem_submit_t = 0.0
+    overlap_armed = False
+    prev_live_count = 0
+    audit_pending_until = 0.0
+    prev_reid_urgent = False
+    cap_banner_text = ""
+    cap_banner_until = 0.0
+    headless_cap_count = 0
+    empty_snap = SemanticSnapshot(enabled=False, hold_target=args.gesture_hold_sec, grace_sec=args.gesture_grace_sec)
+    cached_temp_c = read_cpu_temp_c()
+    last_temp_t = boot_t
+    last_stream_push_t = 0.0
+    stream_push_interval = 0.80 / max(1.0, float(args.stream_fps))
 
     try:
         while not stop.is_set():
-            if args.max_seconds > 0 and (time.monotonic() - started) >= args.max_seconds:
-                break
+            if args.max_seconds > 0:
+                if first_frame_received and (time.monotonic() - started) >= args.max_seconds:
+                    break
+                if (not first_frame_received) and (time.monotonic() - boot_t) >= args.max_seconds + 15.0:
+                    break
 
             cam_seq, item = frame_slot.get(cam_seq, timeout=0.5)
             if item is None:
@@ -155,7 +287,12 @@ def main() -> None:
                     raise det_worker.error
                 continue
 
-            f_seq, t_cap, main_bgr, lores_bgr, lux, frame_fov = item
+            if not first_frame_received:
+                started = time.monotonic()
+                last_log = started
+                first_frame_received = True
+
+            f_seq, t_cap, main_bgr, lores_bgr, lux, frame_fov = item[:6]
 
             # 0. Live FOV switch (web UI): rebuild lens geometry & reset image-space state
             if frame_fov != active_fov:
@@ -170,6 +307,14 @@ def main() -> None:
                 cached_detections = []
                 frames_since_det = 999
                 discard_det_before_seq = f_seq
+                track_ts.clear()
+                ai_ts.clear()
+                overlap_armed = False
+                prev_live_count = 0
+                audit_pending_until = 0.0
+                prev_reid_urgent = False
+                if sem_worker is not None:
+                    sem_worker.reset_hand_cache()
                 if servo:
                     servo.hold_position()
                 if stream:
@@ -193,10 +338,13 @@ def main() -> None:
 
             # 3. Adaptive detector pacing + Proactive 720p Foveated Far-Range ROI & SAHI horizon scan
             base_k = max(1, args.frame_skip)
-            has_targets = bool(tracker.tracks) if is_group_mode else (tracker.locked_id is not None)
+            has_targets = bool(tracker.tracks) if framing_mode == "group" else (tracker.locked_id is not None)
             if fovea_cooldown > 0:
                 fovea_cooldown -= 1
-            if args.enable_fovea:
+            fovea_active = (args.enable_fovea is True) or (
+                args.enable_fovea is None and framing_mode == "speaker" and (0.0 < det_ms_ema <= 20.0)
+            )
+            if fovea_active:
                 fovea_xy, fovea_urgent = select_fovea_target(
                     tracker.tracks,
                     args.width,
@@ -207,8 +355,12 @@ def main() -> None:
             else:
                 fovea_xy, fovea_urgent = None, False
 
-            min_k = 2 if det_ms_ema > 22.0 else 1
-            if not args.adaptive_skip:
+            is_gil_free = bool(getattr(det_worker, "is_gil_free", False))
+            min_k = 1 if is_gil_free else (2 if det_ms_ema > 22.0 else 1)
+            if (not is_gil_free) and framing_mode == "group" and args.fps >= 45 and det_ms_ema > 0.0:
+                if det_ms_ema > (1000.0 / float(args.fps)) * 0.80:
+                    min_k = max(min_k, 2)
+            if (not args.adaptive_skip) or (is_gil_free and base_k == 1):
                 eff_k = base_k
             elif fovea_urgent:
                 eff_k = min_k  # Immediately verify fading distant target in 720p native crop without saturating heavy models
@@ -224,7 +376,10 @@ def main() -> None:
                 else:
                     eff_k = base_k
 
-            if frames_since_det >= eff_k and not det_worker.busy:
+            can_submit = (frames_since_det >= eff_k) and (
+                (is_gil_free and eff_k == 1) or (not det_worker.busy)
+            )
+            if can_submit:
                 det_lores = lores_bgr if lores_bgr is not None else main_bgr
                 det_worker.submit(f_seq, t_cap, det_lores, main_bgr, lux=lux, fovea_xy=fovea_xy)
                 det_submit_count += 1
@@ -232,7 +387,7 @@ def main() -> None:
                     fovea_cooldown = 3
                 frames_since_det = 0
                 # Only wait inline if using a super-light <12ms model; for 320x576 (~25ms), pipeline asynchronously!
-                if fresh_det is None and (0.0 < det_ms_ema <= 12.5):
+                if (not is_gil_free) and fresh_det is None and (0.0 < det_ms_ema <= 12.5):
                     res_seq, fresh_det = det_worker.wait_result(res_seq, timeout=0.013)
                     if fresh_det is not None and fresh_det[0] < discard_det_before_seq:
                         fresh_det = None
@@ -245,6 +400,7 @@ def main() -> None:
                 if used_fovea and dets_xywh:
                     fovea_hits += 1
                 det_ms_ema = det_ms if det_ms_ema <= 0 else (0.85 * det_ms_ema + 0.15 * det_ms)
+                ai_ts.append(time.monotonic())
                 cached_detections = dets_xywh
 
                 if dets_xywh:
@@ -268,12 +424,115 @@ def main() -> None:
             else:
                 tracks = tracker.predict_only()
 
-            # 5. Connect Yellow Head Anchors -> Group Midpoint Hub -> 1-Euro + 50 Hz SIMC IBVS PID
+            # 5. Apply Semantic Gesture & Re-ID Decisions, then Compute Framing Target
+            sem_snap = sem_worker.get_snapshot() if sem_worker is not None else empty_snap
+            if sem_snap.command_seq != last_sem_cmd_seq:
+                last_sem_cmd_seq = sem_snap.command_seq
+                if sem_snap.command_type == "CAPTURE_PHOTO":
+                    if stream is not None:
+                        res = stream.save_capture_async(fallback_bgr=main_bgr)
+                        if res.get("ok"):
+                            cap_banner_text = f"PHOTO CAPTURED #{res['count']}: {res['stem']}"
+                            cap_banner_until = time.monotonic() + 2.8
+                    else:
+                        headless_cap_count += 1
+                        now_dt = datetime.now()
+                        stem = now_dt.strftime("cap_%Y%m%d_%H%M%S_") + f"{now_dt.microsecond // 1000:03d}"
+                        raw_snap = main_bgr.copy()
+                        meta_snap = {
+                            "framing_mode": framing_mode,
+                            "locked_id": tracker.locked_id,
+                            "active_boxes": tracker.get_active_track_boxes(),
+                        }
+                        metrics_snap = {
+                            "fps": round(pipeline_fps, 1),
+                            "pipeline_fps": round(pipeline_fps, 1),
+                            "ai_fps": round(ai_fps, 1),
+                            "model": model_name,
+                            "framing_mode": framing_mode,
+                            "locked_id": tracker.locked_id,
+                            "capture_count": headless_cap_count,
+                        }
+                        threading.Thread(
+                            target=write_capture_files,
+                            args=(Path(args.capture_dir), stem, None, raw_snap, meta_snap, metrics_snap, now_dt),
+                            name="capture-writer",
+                            daemon=True,
+                        ).start()
+                        cap_banner_text = f"PHOTO CAPTURED #{headless_cap_count}: {stem}"
+                        cap_banner_until = time.monotonic() + 2.8
+                elif sem_snap.command_type == "ENROLL_LOCK" and sem_snap.command_tid is not None:
+                    last_sem_audit_seq = sem_snap.audit_seq
+                    overlap_armed = False
+                    prev_live_count = 0
+                    audit_pending_until = 0.0
+                    prev_reid_urgent = False
+                    tracker.set_speaker_lock(sem_snap.command_tid, reid_enrolled=True)
+                    framing_mode = "speaker"
+                    euro_pan.reset()
+                    euro_tilt.reset()
+                    last_locked_id = sem_snap.command_tid
+                elif sem_snap.command_type == "UNLOCK_GROUP":
+                    last_sem_audit_seq = sem_snap.audit_seq
+                    overlap_armed = False
+                    prev_live_count = 0
+                    audit_pending_until = 0.0
+                    prev_reid_urgent = False
+                    tracker.set_group_mode()
+                    framing_mode = "group"
+                    euro_pan.reset()
+                    euro_tilt.reset()
+                    last_locked_id = None
+
+            if sem_snap.audit_seq != last_sem_audit_seq:
+                last_sem_audit_seq = sem_snap.audit_seq
+                audit_pending_until = 0.0
+
+            if sem_snap.reid_seq != last_sem_reid_seq:
+                last_sem_reid_seq = sem_snap.reid_seq
+                if framing_mode == "speaker" and tracker.reid_enrolled and sem_snap.reid_target_tid is not None:
+                    if sem_snap.reid_target_tid < 0:
+                        tracker.release_reid_lock()
+                        euro_pan.reset()
+                        euro_tilt.reset()
+                        last_locked_id = None
+                        overlap_armed = False
+                        audit_pending_until = 0.0
+                    else:
+                        new_lid = tracker.apply_reid_lock(sem_snap.reid_target_tid)
+                        if new_lid is not None:
+                            euro_pan.reset()
+                            euro_tilt.reset()
+                            last_locked_id = new_lid
+
+            active_boxes = tracker.get_active_track_boxes()
+            now_sub = time.monotonic()
+            if framing_mode == "speaker" and tracker.reid_enrolled and tracker.locked_id is not None:
+                reid_urgent, overlap_armed, prev_live_count, audit_pending_until = _step_reid_crossover_latch(
+                    now_sub, active_boxes, tracker.locked_id, overlap_armed, prev_live_count, audit_pending_until
+                )
+            else:
+                reid_urgent = False
+                overlap_armed = False
+                prev_live_count = 0
+                audit_pending_until = 0.0
+
+            urgent_edge = reid_urgent and not prev_reid_urgent
+            prev_reid_urgent = reid_urgent
+            sem_submit_dt = (
+                0.28
+                if (framing_mode == "group" and sem_snap.hold_action is None and sem_snap.hand_landmarks_2d is None)
+                else 0.065
+            )
+            if sem_worker is not None and (urgent_edge or (now_sub - last_sem_submit_t) >= sem_submit_dt):
+                sem_worker.submit(main_bgr, active_boxes, framing_mode, tracker.locked_id, reid_urgent=reid_urgent)
+                last_sem_submit_t = now_sub
+
             head_targets: list[tuple[list[float], tuple[float, float], float]] = []
             hub_anchor: tuple[float, float] | None = None
             border_crowded = False
 
-            if is_group_mode:
+            if framing_mode == "group":
                 if tracks:
                     weighted_anchors: list[tuple[float, float, float]] = []
                     person_boxes: list[list[float]] = []
@@ -297,7 +556,7 @@ def main() -> None:
             else:
                 live_tracks = [t for t in tracks if not t[5]]
                 if live_tracks and tracker.locked_id is not None:
-                    primary = live_tracks[0]
+                    primary = next((t for t in live_tracks if t[4] == tracker.locked_id), live_tracks[0])
                     if last_locked_id != primary[4]:
                         euro_pan.reset()
                         euro_tilt.reset()
@@ -305,6 +564,8 @@ def main() -> None:
                     pt, hbox = adaptive_head_anchor(primary[:4], args.width, args.height)
                     head_targets.append((hbox, pt, 1.0))
                     hub_anchor = pt
+                else:
+                    last_locked_id = None
 
             if hub_anchor is not None:
                 opt_x_deg, opt_y_deg = cam_model.pixel_to_angle_deg(hub_anchor[0], hub_anchor[1])
@@ -317,39 +578,108 @@ def main() -> None:
                     servo.hold_position()
 
             total_frames += 1
-            win_frames += 1
             now = time.monotonic()
-            win_dt = now - last_log
-            inst_fps = win_frames / max(1e-3, win_dt) if win_dt >= 0.25 else total_frames / max(1e-3, now - started)
+            track_ts.append(now)
+            pipeline_fps = _sliding_window_rate(track_ts, now, 2.0)
+            ai_fps = _sliding_window_rate(ai_ts, now, 2.0)
 
             servo_state = servo.state_label if servo else "DISABLED"
             pan_d = round(servo.pan_deg, 1) if servo else args.pan_center
             tilt_d = round(servo.tilt_deg, 1) if servo else args.tilt_center
             duty_d = round(servo.duty_pct, 1) if servo else 0.0
-            n_people = len(head_targets)
+            n_people = len(active_boxes)
 
-            if stream or show_preview:
-                hud_prefix = (
-                    f"FPS:{inst_fps:4.1f} | Det:{det_ms_ema:4.1f}ms | People:{n_people} | "
-                    f"Servo:{servo_state}({pan_d:.0f},{tilt_d:.0f}) Duty:{duty_d:.0f}%"
+            if (now - last_temp_t) >= 1.0:
+                cached_temp_c = read_cpu_temp_c()
+                last_temp_t = now
+
+            need_stream_push = bool(stream) and ((now - last_stream_push_t) >= stream_push_interval)
+            if show_preview or need_stream_push:
+                cur_tracker_label = (
+                    "FastTracker-CG+OSNet+SFace"
+                    if (framing_mode == "speaker" and sem_worker is not None)
+                    else "FastTracker-CG (Turbo/No-ReID)"
                 )
-                packet = (main_bgr, cached_detections, tracks, head_targets, hub_anchor, comfort_rect, hud_prefix)
-                if stream:
+                hud_prefix = f"Pipeline:{pipeline_fps:4.1f} FPS | AI:{ai_fps:4.1f} FPS | People:{n_people}"
+                use_cap_banner = bool(cap_banner_text and now < cap_banner_until and cap_banner_until >= sem_snap.banner_until)
+                eff_banner_text = cap_banner_text if use_cap_banner else sem_snap.banner_text
+                eff_banner_until = cap_banner_until if use_cap_banner else sem_snap.banner_until
+                hud_meta = {
+                    "fps": pipeline_fps,
+                    "pipeline_fps": pipeline_fps,
+                    "ai_fps": ai_fps,
+                    "effective_k": eff_k,
+                    "model": model_name,
+                    "ai_res": ai_res_str,
+                    "cam_res": cam_res_str,
+                    "tracker": cur_tracker_label,
+                    "framing_mode": framing_mode,
+                    "locked_id": tracker.locked_id,
+                    "reid_enrolled": tracker.reid_enrolled,
+                    "reid_state": sem_snap.reid_state,
+                    "reid_sim": sem_snap.reid_sim,
+                    "semantic_enabled": sem_worker is not None,
+                    "n_people": n_people,
+                    "active_boxes": active_boxes,
+                    "gesture_raw": sem_snap.gesture_raw,
+                    "hold_gesture": sem_snap.hold_gesture,
+                    "hold_action": sem_snap.hold_action,
+                    "hold_elapsed": sem_snap.hold_elapsed,
+                    "hold_target": sem_snap.hold_target,
+                    "hold_progress": sem_snap.hold_progress,
+                    "hold_paused": sem_snap.hold_paused,
+                    "grace_rem": sem_snap.grace_rem,
+                    "grace_sec": sem_snap.grace_sec,
+                    "owner_tid": sem_snap.owner_tid,
+                    "hand_landmarks_2d": sem_snap.hand_landmarks_2d,
+                    "hand2_landmarks_2d": sem_snap.hand2_landmarks_2d,
+                    "palm_center": sem_snap.palm_center,
+                    "palm_size": sem_snap.palm_size,
+                    "banner_text": eff_banner_text,
+                    "banner_until": eff_banner_until,
+                }
+                packet = (main_bgr, cached_detections, tracks, head_targets, hub_anchor, comfort_rect, hud_prefix, hud_meta)
+                if need_stream_push:
+                    last_stream_push_t = now
                     metrics = {
-                        "fps": round(inst_fps, 1),
-                        "avg_fps": round(total_frames / max(1e-3, now - started), 1),
-                        "det_ms": round(det_ms_ema, 2),
+                        "fps": round(pipeline_fps, 1),
+                        "pipeline_fps": round(pipeline_fps, 1),
+                        "ai_fps": round(ai_fps, 1),
                         "model": model_name,
+                        "ai_res": ai_res_str,
+                        "cam_res": cam_res_str,
+                        "tracker": cur_tracker_label,
                         "fov_mode": "natural" if use_natural_fov else "wide",
                         "hfov_deg": round(eff_hfov, 1),
                         "vfov_deg": round(eff_vfov, 1),
                         "effective_k": eff_k,
                         "camera_backend": camera.active_backend,
-                        "framing_mode": args.framing_mode,
+                        "framing_mode": framing_mode,
+                        "locked_id": tracker.locked_id,
                         "tracked_people": n_people,
+                        "fovea_active": fovea_active,
                         "fovea_recoveries": fovea_hits,
                         "clahe": det_worker.clahe_active,
                         "lux": round(lux, 1),
+                        "semantic_enabled": sem_worker is not None,
+                        "reid_active": bool(framing_mode == "speaker" and tracker.reid_enrolled),
+                        "reid_loaded": bool(sem_snap.reid_loaded),
+                        "reid_enrolled": tracker.reid_enrolled,
+                        "reid_state": sem_snap.reid_state,
+                        "occ_state": sem_snap.occ_state,
+                        "reid_sim": round(sem_snap.reid_sim, 3),
+                        "reid_face_sim": round(sem_snap.reid_face_sim, 3),
+                        "reid_body_sim": round(sem_snap.reid_body_sim, 3),
+                        "gesture_raw": sem_snap.gesture_raw,
+                        "hold_gesture": sem_snap.hold_gesture,
+                        "hold_action": sem_snap.hold_action,
+                        "hold_elapsed": round(sem_snap.hold_elapsed, 2),
+                        "hold_target": round(sem_snap.hold_target, 1),
+                        "hold_progress": round(sem_snap.hold_progress, 3),
+                        "hold_paused": sem_snap.hold_paused,
+                        "grace_rem": round(sem_snap.grace_rem, 2),
+                        "grace_sec": round(sem_snap.grace_sec, 1),
+                        "banner_text": eff_banner_text,
                         "servo_state": servo_state,
                         "pwm_relaxed": bool(servo.pwm_relaxed_pan and servo.pwm_relaxed_tilt) if servo else False,
                         "tilt_silent": bool(servo.pwm_relaxed_tilt) if servo else False,
@@ -358,7 +688,7 @@ def main() -> None:
                         "err_pan_deg": round(servo.err_pan, 2) if servo else 0.0,
                         "err_tilt_deg": round(servo.err_tilt, 2) if servo else 0.0,
                         "servo_duty_pct": duty_d,
-                        "temp_c": round(read_cpu_temp_c(), 1),
+                        "temp_c": round(cached_temp_c, 1),
                     }
                     stream.submit(packet, metrics)
                 if show_preview:
@@ -366,29 +696,38 @@ def main() -> None:
                         main_bgr, cached_detections, tracks, head_targets, hub_anchor, comfort_rect, hud_prefix,
                         out_wh=(args.stream_width, args.stream_height),
                         show_boxes=args.show_boxes,
+                        hud_meta=hud_meta,
                     )
-                    cv2.imshow("YOLO26 RPi5 HD Active Tracking", vis)
-                    if cv2.waitKey(1) == 27:
+                    cv2.imshow("YOLO26 Active Tracking", vis)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == 27:
                         break
+                    if key == ord("c") and stream:
+                        stream.save_capture()
 
-            if win_dt >= 2.0:
-                temp_c = read_cpu_temp_c()
+            if (now - last_log) >= 2.0:
+                temp_c = cached_temp_c
                 z_val = stream.current_zoom if stream else 1.0
                 print(
-                    f"frames={total_frames} fps={win_frames / win_dt:.1f} (avg={total_frames / (now - started):.1f}) "
-                    f"det_ms={det_ms_ema:.1f} k={eff_k} people={n_people} zoom={z_val:.2f}x "
-                    f"fovea={fovea_hits} clahe={int(det_worker.clahe_active)} "
+                    f"frames={total_frames} pipeline_fps={pipeline_fps:.1f} ai_fps={ai_fps:.1f} k={eff_k} "
+                    f"mode={framing_mode} lock={tracker.locked_id} reid={sem_snap.reid_state}({sem_snap.reid_sim:.2f}) "
+                    f"people={n_people} zoom={z_val:.2f}x hand={sem_snap.gesture_raw} "
                     f"servo={servo_state}({pan_d:.1f},{tilt_d:.1f}) duty={duty_d:.0f}% temp={temp_c:.1f}C",
                     flush=True,
                 )
-                win_frames = 0
                 last_log = now
 
     finally:
         stop.set()
+        if browser_timer is not None:
+            browser_timer.cancel()
         frame_slot.close()
+        if sem_worker is not None:
+            sem_worker.close()
         camera.join(timeout=3)
         det_worker.join(timeout=3)
+        if sem_worker is not None:
+            sem_worker.join(timeout=3)
         if servo:
             servo.join(timeout=8.0)
         if stream:
