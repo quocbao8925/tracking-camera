@@ -1,48 +1,47 @@
 # Changelog — `refactor/core-pipeline`
 
 - **Nhánh:** `refactor/core-pipeline`
-- **Commit mới nhất trước changelog:** `9abb700` (`fix: prevent orange coast-box drift and servo chasing at far range`)
+- **Commit mới nhất trước changelog:** `ffaada2` (`perf: fix MJPEG 24 FPS phase pacing, enable TCP_NODELAY/SO_SNDBUF`)
 - **Tách nhánh từ:** `develop/mediapipe-osnet` (`928c9d5`)
-- **Thay đổi code trong đợt refactor + fix (`928c9d5..9abb700`, chưa tính `changelog.md`):** `9 files changed, 154 insertions(+), 939 deletions(-)`
-- **Tổng thay đổi code so với `main` (`b7cd5a6..9abb700`, chưa tính `changelog.md`):** `14 files changed, 3649 insertions(+), 1443 deletions(-)`
-- **Quy mô codebase:** giảm từ `6,404` dòng xuống **`5,619` dòng** (`-785` dòng / `-12.3%`)
+- **Thay đổi code trong đợt refactor + fix (`928c9d5..ffaada2`, chưa tính `changelog.md`):** `9 files changed, 178 insertions(+), 944 deletions(-)`
+- **Tổng thay đổi code so với `main` (`b7cd5a6..ffaada2`, chưa tính `changelog.md`):** `14 files changed, 3672 insertions(+), 1447 deletions(-)`
+- **Quy mô codebase:** giảm từ `6,404` dòng xuống **`5,638` dòng** (`-766` dòng / `-12.0%`)
 
 ---
 
-## 1. Sửa lỗi trôi box ảo màu cam & giật camera ở tầm xa ~5m (`9abb700`)
+## 1. Tối ưu Web Streaming 24 FPS mượt & chống khựng Wi-Fi (`ffaada2` + cấu hình Pi)
 
-Khắc phục triệt để hiện tượng ở cự ly ~5m (khi box người chỉ rộng ~`60–80 px`) nếu rớt detection 1–2 nhịp AI sẽ sinh box ảo màu cam (`coast`) trôi sang bên cạnh làm servo quay đuổi theo rồi giật mạnh quay về:
+Khắc phục hiện tượng stream MJPEG bị hụt FPS xuống `14.3–14.9 FPS` và tránh đứng hình tích tụ buffer TCP qua Wi-Fi (trong khi `pipeline_fps` / `ai_fps` vẫn giữ nguyên):
+
+1. **Điều nhịp phase accumulator đạt đúng `24 FPS` (`pipeline/stream.py`, `pipeline/app.py`):**
+   - Trong `pipeline/app.py`: chỉnh `stream_push_interval = min(0.015, 0.45 / max(1.0, float(args.stream_fps)))` để đẩy mọi frame `56 FPS` tới `stream.submit()`.
+   - Trong `pipeline/stream.py`: thay bộ lọc `now - self.last_publish < interval` ở `_run_encoder()` (vốn làm rớt ~40% khung hình do lệch pha `35.7 ms` vs `41.7 ms`) bằng phase accumulator `_next_publish_t` đặt lịch đúng chu kỳ `41.7 ms` (`~24 FPS`).
+2. **Tối ưu socket TCP cho MJPEG live (`pipeline/stream.py`):**
+   - Bật `TCP_NODELAY = 1` trong `Handler.setup()` để bỏ Nagle delay.
+   - Giới hạn `SO_SNDBUF = 65536` (`64 KB`) và `settimeout(5.0)` trên kết nối `/stream.mjpg` để không dồn hàng đợi JPEG cũ khi Wi-Fi nhiễu.
+3. **Tắt Wi-Fi Power Save trên Raspberry Pi 5:**
+   - Chạy `iw dev wlan0 set power_save off` và lưu vĩnh viễn tại `/etc/NetworkManager/conf.d/wifi-powersave-off.conf` (`wifi.powersave = 2`) để chip Wi-Fi không tự ngủ giữa chừng.
+
+## 2. Sửa lỗi trôi box ảo màu cam & giật camera ở tầm xa ~5m (`9abb700`)
+
+Khắc phục hiện tượng ở cự ly ~5m (khi box người chỉ rộng ~`60–80 px`) nếu rớt detection 1–2 nhịp AI sẽ sinh box ảo màu cam (`coast`) trôi sang bên cạnh làm servo quay đuổi theo rồi giật mạnh quay về:
 
 1. **Chặn box `coast` lái servo trong `GROUP` mode (`pipeline/app.py`):**
    - Chỉ tính `head_targets` và `hub_anchor` từ các track đang có detection thật (`live_group_tracks = [t for t in tracks if not t[5]]`).
-   - Khi tạm thời toàn bộ track đều `coast`, giữ nguyên vị trí bằng `servo.hold_position()` và không reset bộ lọc `OneEuroFilter` (`euro_pan` / `euro_tilt`) để camera không quay lệch theo box ảo và không giật khi bắt lại.
+   - Khi tạm thời toàn bộ track đều `coast`, giữ nguyên vị trí bằng `servo.hold_position()` và không reset `OneEuroFilter` (`euro_pan` / `euro_tilt`).
 2. **Phanh gấp & đóng băng vận tốc Kalman khi `coast` (`tracker/fasttracker_constant_gain.py`):**
-   - Trong `FastTrack.predict()` và `SpeakerFastTracker.predict_only()`: giữ nguyên dự đoán bình thường khi `time_since_update == 0` (giữa các nhịp AI), giảm mạnh vận tốc (`*= 0.40`) ở nhịp miss đầu (`time_since_update == 1`), và đưa vận tốc về `0` / dừng ngoại suy vị trí từ `time_since_update >= 2` để box màu cam đứng yên ngay vị trí cuối cùng thay vì trượt khỏi thân người.
+   - Trong `FastTrack.predict()` và `SpeakerFastTracker.predict_only()`: giữ nguyên dự đoán bình thường khi `time_since_update == 0` (giữa các nhịp AI), giảm mạnh vận tốc (`*= 0.40`) ở nhịp miss `time_since_update == 1`, và đưa vận tốc về `0` / dừng ngoại suy vị trí từ `time_since_update >= 2`.
 3. **Khôi phục ngưỡng `new_track_thresh = 0.40` (`pipeline/app.py`):**
-   - Hạ `new_track_thresh` ở `GROUP` mode từ `0.45` về lại `0.40` (`det_thresh + 0.05`) giống `main` để bắt lại người ở 5m nhanh và ổn định.
+   - Hạ `new_track_thresh` ở `GROUP` mode từ `0.45` về lại `0.40` (`det_thresh + 0.05`) như `main` để bắt lại người ở 5m ổn định.
 
-## 2. Những gì giữ lại & tối ưu so với `develop/mediapipe-osnet` (`928c9d5..15eee20`)
+## 3. Những gì giữ lại & tinh gọn từ `develop/mediapipe-osnet` (`928c9d5..15eee20`)
 
-1. **MediaPipe Gesture Wakeup (ẩn khung xương 21 điểm trên HUD + sửa cache giả):**
-   - Giữ đầy đủ cử chỉ **5 ngón (`OPEN_PALM` / `TWO_PALMS`, 3.0s)** để Lock/Switch Speaker & Unlock Group, và **2 ngón (`PEACE_SIGN`, 2.0s)** để Capture Photo (`/capture`, `_hud.jpg` + `_raw.jpg` + `.json`).
-   - Gỡ bỏ `HAND_CONNECTIONS`, `hand_landmarks_2d`, `hand2_landmarks_2d` khỏi `pipeline/semantic.py` và `pipeline/stream.py` — **không còn vẽ khung xương/chấm khớp tay trên HUD**, chỉ giữ vòng tròn tiến độ `HOLD`, pill hành động và banner.
-   - Sửa lỗi trong `MediaPipeHandRecognizer.detect_hands()`: không cache `_cached_palm` khi phân loại là `"NONE"` (tránh tình trạng model tiếp tục bypass/scan `10 Hz` lên vùng áo/trán giả trong nhiều tick).
-2. **Re-ID cô đọng chỉ dùng OSNet x0.25 (`886 KB`):**
-   - Thay `HybridReIDEngine` bằng `OSNetReIDEngine` (`osnet_x0_25_msmt17.onnx`, vector 512-D chuẩn hóa L2), lazy-load khi Lock Speaker, giữ đầy đủ tìm lại khi mất dấu (`SEARCHING`), anti-hijack audit định kỳ/crossover (`1.0–2.0 Hz`), và gallery anchor + dynamic slots.
-3. **Giữ Auto-CLAHE (`pipeline/detector.py`):**
-   - Kiểm chứng trên Raspberry Pi 5 (`568x320`): bước kiểm tra độ sáng chỉ tốn **`0.047 ms`** (khi phòng đủ sáng bỏ qua ngay) và chạy CLAHE tốn **`2.530 ms`** trên tiến trình AI con (Core `[2, 3]`) khi thiếu sáng/ngược sáng (`lux < 8` hoặc `mean_luma < 72`), hoàn toàn **0 ms ảnh hưởng lên Core 1 (`pipeline_fps`)**.
-4. **PiSP Dual-Stream, GIL-free Detector & SharedMemory gọn nhẹ:**
-   - Giữ `picamera2` PiSP dual-stream `56 FPS` (`natural 78.9° FOV`), `DetectorWorkerProcess` (SharedMemory trên `/dev/shm`), `FastTracker-CG` + Stage-2.6 `confirmed_prox`, PID servo (`tilt_center=93.0`), và cặp chỉ số `pipeline_fps` / `ai_fps`.
-   - Thu gọn SharedMemory từ `8.3 MB` xuống **`1.8 MB`** (`(in_h+16)*(in_w+16)*3 * 3`), nằm gọn trong L3 cache `2 MB` của Pi 5.
+- **MediaPipe Gesture Wakeup (ẩn khung xương 21 điểm HUD + sửa cache giả):** Giữ cử chỉ 5 ngón (`OPEN_PALM` / `TWO_PALMS`, 3.0s) và 2 ngón (`PEACE_SIGN`, 2.0s Capture `/capture`); bỏ hoàn toàn `HAND_CONNECTIONS`, `hand_landmarks_2d` (chỉ giữ vòng tròn `HOLD`, pill và banner); không cache `_cached_palm` khi gesture là `"NONE"`.
+- **Re-ID cô đọng chỉ dùng OSNet x0.25 (`886 KB`):** Thay `HybridReIDEngine` bằng `OSNetReIDEngine` (bỏ YuNet + SFace `37.2 MB` & Torso H-S Histogram).
+- **Giữ Auto-CLAHE (`pipeline/detector.py`):** `0.047 ms` khi đủ sáng / `2.530 ms` khi thiếu sáng trên Core `[2, 3]`, `0 ms` lên Core 1.
+- **Bỏ Fovea/SAHI & fallback không dùng trên Pi 5:** Bỏ `select_fovea_target`, `DetectorWorkerThread`, `rpicam-vid`, OpenCV/Windows fallback; thu gọn SharedMemory từ `8.3 MB` xuống **`1.8 MB`**.
 
-## 3. Những phần đã gỡ bỏ vì dư thừa
-
-- **Khung xương 21 điểm MediaPipe trên HUD** (`HAND_CONNECTIONS` loop trong `MjpegStream._draw_hand_overlay`) và `hand_landmarks_2d` trong JSON capture.
-- **YuNet + SFace (`37.2 MB`) & Torso H-S Histogram** trong `pipeline/semantic.py`, `pipeline/app.py`, `pipeline/stream.py` (các file `.onnx` trong `models_semantic/` vẫn giữ nguyên trên đĩa cho nhánh `develop/mediapipe-osnet`).
-- **Fovea / SAHI (`select_fovea_target`, 720p crop, `--enable-fovea`/`--no-fovea`, `fovea_*` metrics):** đã mặc định OFF với `model_occ_320x576` (`det_ms > 20 ms`), việc gỡ bỏ giúp thu gọn bộ nhớ SharedMemory 5×.
-- **Fallback không dùng trên Pi 5:** gỡ `rpicam-vid`, OpenCV/Windows webcam fallback, `DetectorWorkerThread` (dùng chung GIL), và các nhánh `os.name == "nt"` / `webbrowser`.
-
-## 4. Quy mô từng file trên `refactor/core-pipeline` (`5,619` dòng)
+## 4. Quy mô từng file trên `refactor/core-pipeline` (`5,638` dòng)
 
 | Nhóm | File | Số dòng |
 | :--- | :--- | :---: |
@@ -55,7 +54,7 @@ Khắc phục triệt để hiện tượng ở cự ly ~5m (khi box người ch
 | Pipeline | `pipeline/detector.py` | `418` |
 | Pipeline | `pipeline/semantic.py` | `1324` |
 | Pipeline | `pipeline/servo.py` | `301` |
-| Pipeline | `pipeline/stream.py` | `748` |
+| Pipeline | `pipeline/stream.py` | `767` |
 | Pipeline | `pipeline/system.py` | `94` |
 | Tracker | `tracker/constant_gain_kf.py` | `204` |
 | Tracker | `tracker/fasttracker_constant_gain.py` | `1057` |
@@ -63,12 +62,10 @@ Khắc phục triệt để hiện tượng ở cự ly ~5m (khi box người ch
 
 ## 5. Kết quả kiểm chứng trên Raspberry Pi 5 (`model_occ_320x576`, `FPS=56`, `2400 MHz`)
 
-- **Kiểm tra cú pháp (`py_compile`) & unit test:**
-  - `tracking.py`, `pipeline/*.py`, `tracker/*.py` biên dịch đạt (`PYCOMPILE_OK`).
-  - `OSNetReIDEngine` tạo vector chuẩn `(512,)` với `norm=1.00000`; `SpeakerIdentityGallery` enroll/score khớp đúng (`1.000`); `MediaPipeHandRecognizer.detect_hands()` trên ảnh rỗng trả về `(None, "NONE", None)` và không cache tay giả.
-  - Bài test chống trôi coast (`vx = 8.0 px/frame` giả lập, 20 chu kỳ miss liên tiếp): tổng độ trôi chỉ **`18.85 px`** và đóng băng hoàn toàn từ `time_since_update >= 2` (`COAST_FREEZE_OK`).
-- **Chạy thực tế `./tracking.sh` (kiểm chứng sau bản vá `9abb700`, 12s live run):**
-  - `pipeline_fps`: **`55.8–56.1`** (`12s metrics.json: 56.1`)
-  - `ai_fps`: **`29.1–30.2`** (`12s metrics.json: 29.7`)
-  - SharedMemory `/dev/shm/psm_*`: **`1.8 MB`** khi đang chạy; dọn sạch **`0`** file và không còn tiến trình con sau `./tracking.sh stop`.
-  - Nhiệt độ SoC: **`47.4–51.2°C`**.
+- **Kiểm tra cú pháp & unit test:**
+  - `py_compile` (`tracking.py`, `pipeline/*.py`, `tracker/*.py`): `PYCOMPILE_OK`.
+  - `OSNetReIDEngine` `(512,)` `norm=1.00000`; anti-coast-drift test (`vx = 8.0 px/frame`, 20 chu kỳ miss): tổng độ trôi `18.85 px`, đóng băng từ `time_since_update >= 2` (`COAST_FREEZE_OK`).
+- **Đo stream Wi-Fi 15s thực tế (Trước vs. Sau bản vá `ffaada2`):**
+  - **Trước:** `fps = 14.3`, `p95 = 93.0 ms`, `p99 = 94.0 ms`, `max = 109.0 ms`, `Power save: on`.
+  - **Sau:** **`fps = 24.1`** (`362` frames, `avg = 27.3 KB`), **`p95 = 63.0 ms`**, **`p99 = 78.0 ms`**, **`max = 94.0 ms`**, `0` lần khựng `> 180 ms`, `metrics.json` `0` lần `> 150 ms`, **`Power save: off`**.
+  - **Hiệu năng lõi song song lúc stream:** `pipeline_fps = 55.9`, `ai_fps = 29.0`, `temp = 51.8°C`, dọn sạch `0` tiến trình con & `/dev/shm/psm_*` sau `./tracking.sh stop`.
