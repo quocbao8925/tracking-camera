@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import threading
 import time
 from datetime import datetime
@@ -82,6 +83,7 @@ class MjpegStream:
         self.min_publish_interval = 1.0 / max(1.0, float(max_fps))
         self.quality = int(quality)
         self.last_publish = 0.0
+        self._next_publish_t = 0.0
         self.auto_zoom = bool(auto_zoom)
         self.max_zoom = max(1.0, float(max_zoom))
         self.show_boxes = bool(show_boxes)
@@ -108,6 +110,13 @@ class MjpegStream:
         stream = self
 
         class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup()
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
             def do_GET(self):
                 if self.path in ("/", "/index.html"):
                     page = b"""<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
@@ -261,6 +270,11 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.end_headers()
                     self.wfile.write(jpeg)
                 elif self.path == "/stream.mjpg":
+                    try:
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                        self.connection.settimeout(5.0)
+                    except OSError:
+                        pass
                     self.send_response(200)
                     self.send_header("Age", "0")
                     self.send_header("Cache-Control", "no-cache, private")
@@ -388,8 +402,11 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                 continue
             now = time.monotonic()
             interval = self.min_publish_interval if self.active_clients > 0 else max(0.5, self.min_publish_interval)
-            if now - self.last_publish < interval:
-                continue
+            if self.active_clients > 0:
+                if self._next_publish_t <= 0.0 or (now - self._next_publish_t) > interval:
+                    self._next_publish_t = now + interval
+                else:
+                    self._next_publish_t += interval
             self.last_publish = now
 
             frame, detections, tracks, head_targets, hub_anchor, comfort_px, hud_prefix = packet[:7]
@@ -734,8 +751,10 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
         with self.metrics_lock:
             self.metrics = metrics
         now = time.monotonic()
-        interval = self.min_publish_interval if self.active_clients > 0 else max(0.5, self.min_publish_interval)
-        if now - self.last_publish >= interval * 0.85:
+        if self.active_clients > 0:
+            if now >= self._next_publish_t:
+                self.render_slot.put(packet)
+        elif (now - self.last_publish) >= max(0.5, self.min_publish_interval):
             self.render_slot.put(packet)
 
     def close(self) -> None:

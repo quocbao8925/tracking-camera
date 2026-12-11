@@ -248,7 +248,7 @@ def main() -> None:
     cached_temp_c = read_cpu_temp_c()
     last_temp_t = boot_t
     last_stream_push_t = 0.0
-    stream_push_interval = 0.80 / max(1.0, float(args.stream_fps))
+    stream_push_interval = min(0.015, 0.45 / max(1.0, float(args.stream_fps)))
 
     try:
         while not stop.is_set():
