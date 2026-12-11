@@ -140,7 +140,7 @@ def main() -> None:
     min_area_px = max(64, int(round(0.00025 * args.width * args.height)))
     tracker = SpeakerFastTracker(
         det_thresh=args.det_thresh,
-        new_track_thresh=max(args.det_thresh + 0.10, 0.45 if is_group_mode else 0.38),
+        new_track_thresh=max(args.det_thresh + 0.05, 0.40 if is_group_mode else 0.38),
         track_buffer=max(40, int(args.fps * 1.5)),
         min_box_area=min_area_px,
         min_hits=3 if is_group_mode else 2,
@@ -477,17 +477,17 @@ def main() -> None:
             border_crowded = False
 
             if framing_mode == "group":
-                if tracks:
+                live_group_tracks = [t for t in tracks if not t[5]]
+                if live_group_tracks:
                     weighted_anchors: list[tuple[float, float, float]] = []
                     person_boxes: list[list[float]] = []
-                    for trk in tracks:
+                    for trk in live_group_tracks:
                         bx = [float(trk[0]), float(trk[1]), float(trk[2]), float(trk[3])]
                         w_i = float(trk[7]) if len(trk) > 7 else 1.0
                         pt, hbox = adaptive_head_anchor(bx, args.width, args.height)
                         head_targets.append((hbox, pt, w_i))
                         weighted_anchors.append((pt[0], pt[1], w_i))
-                        if not trk[5]:
-                            person_boxes.append(bx)
+                        person_boxes.append(bx)
                     hub_anchor, border_crowded = compute_group_hub_target(
                         weighted_anchors, person_boxes, args.width, args.height
                     )
@@ -495,7 +495,7 @@ def main() -> None:
                         euro_pan.reset()
                         euro_tilt.reset()
                         last_locked_id = 1
-                else:
+                elif not tracks:
                     last_locked_id = None
             else:
                 live_tracks = [t for t in tracks if not t[5]]

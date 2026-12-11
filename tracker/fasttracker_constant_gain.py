@@ -285,6 +285,8 @@ class FastTrack:
         return xywh2xyxy(self.kf.x[:4, 0])
 
     def predict(self):
+        if self.time_since_update >= 1:
+            self.kf.x[4:8] = 0.0
         self.time_since_update += 1
         predicted_box = self.kf.predict()
         self.state_history.append(self.kf.x.copy())
@@ -681,11 +683,14 @@ class SpeakerFastTracker:
         self.frame_id += 1
         for track in self.tracks:
             if not track.is_lost or (self.multi_target and track.group_weight > 0.0):
-                # Dampen coasting velocity gently when unmatched so coasting boxes never drift off-screen
-                if track.time_since_update > 0:
-                    track.kf.x[4:8] *= 0.94
-                track.kf.predict()
-                track.state_history.append(track.kf.x.copy())
+                # Brake and freeze coasting velocity quickly after missed detections so far boxes never drift aside
+                if track.time_since_update >= 2:
+                    track.kf.x[4:8] = 0.0
+                else:
+                    if track.time_since_update == 1:
+                        track.kf.x[4:8] *= 0.40
+                    track.kf.predict()
+                    track.state_history.append(track.kf.x.copy())
         if self.multi_target:
             self._update_group_weights(is_predict_only=True)
         return self._get_tracking_outputs()
