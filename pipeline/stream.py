@@ -13,7 +13,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .semantic import HAND_CONNECTIONS
 from .system import LatestSlot, pin_current_thread
 
 
@@ -37,7 +36,6 @@ def write_capture_files(
         hud_path.write_bytes(hud_jpeg)
     cv2.imwrite(str(raw_path), raw_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
 
-    lm2d = hud_meta.get("hand_landmarks_2d")
     meta_out = {
         "timestamp": now_dt.isoformat(timespec="milliseconds"),
         "stem": stem,
@@ -45,7 +43,6 @@ def write_capture_files(
         "metrics": metrics_copy,
         "active_boxes": hud_meta.get("active_boxes", []),
         "palm_center": [round(float(v), 1) for v in hud_meta["palm_center"]] if hud_meta.get("palm_center") else None,
-        "hand_landmarks_2d": [[round(float(x), 1), round(float(y), 1)] for x, y in lm2d] if lm2d is not None else None,
     }
     json_path.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
     tags = "hud+raw+json" if hud_jpeg is not None else "raw+json"
@@ -130,7 +127,7 @@ button.cap:active{background:#6e40c9}
 img{width:min(100vw,1160px);height:auto;display:block;margin:8px auto;border-radius:6px;border:1px solid #30363d}
 .hint{color:#8b949e;font-size:12px;margin:4px 12px 10px;font-family:monospace}
 .toast{display:inline-block;margin:2px 0 6px;padding:3px 10px;border-radius:5px;font-family:monospace;font-size:12px;color:#58a6ff;background:#161b22;border:1px solid #30363d;min-height:16px}</style>
-<header><b>YOLO26 + MediaPipe + OSNet/SFace</b><span id=mb class="mode group">GROUP</span><span id=m class=badge>connecting...</span>
+<header><b>YOLO26 + MediaPipe + OSNet</b><span id=mb class="mode group">GROUP</span><span id=m class=badge>connecting...</span>
 <button id=zb onclick="fetch('/toggle_zoom').then(r=>r.json()).then(u)">Auto-Zoom</button>
 <button id=bb onclick="fetch('/toggle_boxes').then(r=>r.json()).then(u)">Boxes: ON</button>
 <button id=fb onclick="this.disabled=true;fetch('/toggle_fov').then(r=>r.json()).then(u).finally(()=>setTimeout(()=>this.disabled=false,1500))">FOV</button>
@@ -559,23 +556,6 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
         hold_g = hud_meta.get("hold_gesture")
         hold_action = hud_meta.get("hold_action")
         hold_paused = bool(hud_meta.get("hold_paused", False))
-        raw_g = hud_meta.get("gesture_raw", "NONE")
-        if hold_action == "ENROLL_LOCK" or raw_g == "OPEN_PALM":
-            sk_color = (60, 255, 120)
-        elif hold_action == "UNLOCK_GROUP" or raw_g == "TWO_PALMS":
-            sk_color = (40, 165, 255)
-        elif hold_action == "CAPTURE_PHOTO" or raw_g == "PEACE_SIGN":
-            sk_color = (235, 95, 255)
-        else:
-            sk_color = (195, 205, 215)
-
-        for lm in (hud_meta.get("hand_landmarks_2d"), hud_meta.get("hand2_landmarks_2d")):
-            if lm is not None and len(lm) == 21:
-                pts = [(tx(float(x)), ty(float(y))) for x, y in lm]
-                for a, b in HAND_CONNECTIONS:
-                    cv2.line(vis, pts[a], pts[b], sk_color, 2, cv2.LINE_AA)
-                for px, py in pts:
-                    cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, cv2.LINE_AA)
 
         prog = float(hud_meta.get("hold_progress", 0.0))
         palm_center = hud_meta.get("palm_center")

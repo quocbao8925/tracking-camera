@@ -17,7 +17,6 @@ if "/usr/lib/python3/dist-packages" not in sys.path and os.path.isdir("/usr/lib/
 from pipeline import (
     CameraCaptureThread,
     DetectorWorkerProcess,
-    DetectorWorkerThread,
     LatestSlot,
     MjpegStream,
     Pca9685,
@@ -32,13 +31,11 @@ from pipeline import (
     pin_current_thread,
     read_cpu_temp_c,
     resolve_default_model,
-    select_fovea_target,
 )
 
 __all__ = [
     "CameraCaptureThread",
     "DetectorWorkerProcess",
-    "DetectorWorkerThread",
     "LatestSlot",
     "MjpegStream",
     "Pca9685",
@@ -53,7 +50,6 @@ __all__ = [
     "pin_current_thread",
     "read_cpu_temp_c",
     "resolve_default_model",
-    "select_fovea_target",
 ]
 
 if __name__ == "__main__":

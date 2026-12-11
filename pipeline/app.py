@@ -9,7 +9,6 @@ import os
 import signal
 import threading
 import time
-import webbrowser
 from pathlib import Path
 
 import cv2
@@ -25,7 +24,7 @@ from stabilizer_pid import OneEuroFilter, PinholeCameraModel, ServoPoseHistory
 
 from .camera import CameraCaptureThread
 from .config import parse_args
-from .detector import DetectorWorkerProcess, DetectorWorkerThread, select_fovea_target
+from .detector import DetectorWorkerProcess
 from .semantic import SemanticSnapshot, SemanticWorkerThread, _bbox_iou
 from .servo import ServoThread
 from .stream import MjpegStream, write_capture_files
@@ -94,7 +93,7 @@ def main() -> None:
     if args.kp < 0.6:
         args.kp = max(1.5, args.kp * 6.0)
 
-    show_preview = args.show and (os.name == "nt" or bool(os.environ.get("DISPLAY")))
+    show_preview = args.show and bool(os.environ.get("DISPLAY"))
     if args.show and not show_preview:
         print("No display is available; continuing without OpenCV desktop preview.", flush=True)
 
@@ -152,8 +151,7 @@ def main() -> None:
         coast_hold_frames=8,
     )
 
-    worker_cls = DetectorWorkerThread if args.in_process_detector else DetectorWorkerProcess
-    det_worker = worker_cls(
+    det_worker = DetectorWorkerProcess(
         model_path, args.ncnn_threads, args.conf, args.nms_iou,
         args.width, args.height, args.enable_clahe, stop, args.pin_cores,
     )
@@ -162,10 +160,9 @@ def main() -> None:
     if det_worker.error:
         det_worker.join(timeout=2.0)
         raise det_worker.error
-    det_mode = "thread" if not getattr(det_worker, "is_gil_free", False) else "process-shm"
     ai_res_str = f"{det_worker.in_hw[1]}x{det_worker.in_hw[0]}"
     cam_res_str = f"{args.width}x{args.height}"
-    print(f"[Model] Loaded NCNN FP16 '{model_name}' input={ai_res_str} ({det_mode}, {args.ncnn_threads}T)", flush=True)
+    print(f"[Model] Loaded NCNN FP16 '{model_name}' input={ai_res_str} (process-shm, {args.ncnn_threads}T)", flush=True)
 
     sem_worker: SemanticWorkerThread | None = None
     sem_dir = Path(args.semantic_dir)
@@ -188,14 +185,10 @@ def main() -> None:
                 sem_worker = None
         else:
             print(f"[Semantic] Models not found in {sem_dir}; continuing without gesture/Re-ID.", flush=True)
-    tracker_label = "FastTracker-CG+OSNet+SFace" if sem_worker is not None else "FastTracker-CG"
-
     frame_slot = LatestSlot()
     camera = CameraCaptureThread(
         frame_slot, args.width, args.height, (lores_w, lores_h), args.fps,
-        args.camera_backend, args.fov_mode, args.pin_cores,
-        camera_index=args.camera_index, video_source=args.video_source, mirror=args.mirror,
-        camera_exposure=args.camera_exposure,
+        args.fov_mode, args.pin_cores,
     )
     camera.start()
 
@@ -208,25 +201,14 @@ def main() -> None:
         if args.stream
         else None
     )
-    browser_timer: threading.Timer | None = None
     if stream:
         stream.fov_mode = active_fov
         stream.fov_toggle_cb = camera.request_fov
         if sem_worker is not None:
             stream.unlock_group_cb = sem_worker.request_unlock_group
         stream.start()
-        if os.name == "nt":
-            open_host = "127.0.0.1" if args.stream_host in ("0.0.0.0", "", "::") else args.stream_host
-            stream_url = f"http://{open_host}:{args.stream_port}/"
-            print(f"[Stream] Live HD Auto-Zoom UI: {stream_url} (Ctrl+C to stop)", flush=True)
-        else:
-            disp_host = "<pi-ip>" if args.stream_host in ("0.0.0.0", "", "::") else args.stream_host
-            stream_url = f"http://{disp_host}:{args.stream_port}/"
-            print(f"[Stream] Live HD Auto-Zoom UI: {stream_url}", flush=True)
-        if args.open_browser:
-            browser_timer = threading.Timer(1.0, webbrowser.open, args=(stream_url, 2))
-            browser_timer.daemon = True
-            browser_timer.start()
+        disp_host = "<pi-ip>" if args.stream_host in ("0.0.0.0", "", "::") else args.stream_host
+        print(f"[Stream] Live HD Auto-Zoom UI: http://{disp_host}:{args.stream_port}/", flush=True)
 
     servo = ServoThread(args, pose_history, stop) if args.enable_servo else None
     if servo:
@@ -240,7 +222,6 @@ def main() -> None:
     det_ms_ema = 0.0
     pipeline_fps = 0.0
     ai_fps = 0.0
-    fovea_hits = 0
     track_ts: deque[float] = deque()
     ai_ts: deque[float] = deque()
 
@@ -248,8 +229,6 @@ def main() -> None:
     res_seq = 0
     frames_since_det = 999
     empty_det_streak = 0
-    fovea_cooldown = 0
-    det_submit_count = 0
     prev_frame_servo: tuple[float, float] | None = None
     last_locked_id: int | None = None
     cached_detections: list = []
@@ -336,69 +315,34 @@ def main() -> None:
             if fresh_det is not None and fresh_det[0] < discard_det_before_seq:
                 fresh_det = None  # detection computed on the previous FOV geometry
 
-            # 3. Adaptive detector pacing + Proactive 720p Foveated Far-Range ROI & SAHI horizon scan
+            # 3. Adaptive detector pacing (GIL-free continuous k=1 by default)
             base_k = max(1, args.frame_skip)
             has_targets = bool(tracker.tracks) if framing_mode == "group" else (tracker.locked_id is not None)
-            if fovea_cooldown > 0:
-                fovea_cooldown -= 1
-            fovea_active = (args.enable_fovea is True) or (
-                args.enable_fovea is None and framing_mode == "speaker" and (0.0 < det_ms_ema <= 20.0)
-            )
-            if fovea_active:
-                fovea_xy, fovea_urgent = select_fovea_target(
-                    tracker.tracks,
-                    args.width,
-                    args.height,
-                    allow_proactive=(fovea_cooldown == 0),
-                    empty_scan=(not has_targets and fovea_cooldown == 0 and (det_submit_count % 3 == 2)),
-                )
-            else:
-                fovea_xy, fovea_urgent = None, False
-
-            is_gil_free = bool(getattr(det_worker, "is_gil_free", False))
-            min_k = 1 if is_gil_free else (2 if det_ms_ema > 22.0 else 1)
-            if (not is_gil_free) and framing_mode == "group" and args.fps >= 45 and det_ms_ema > 0.0:
-                if det_ms_ema > (1000.0 / float(args.fps)) * 0.80:
-                    min_k = max(min_k, 2)
-            if (not args.adaptive_skip) or (is_gil_free and base_k == 1):
+            if (not args.adaptive_skip) or base_k == 1:
                 eff_k = base_k
-            elif fovea_urgent:
-                eff_k = min_k  # Immediately verify fading distant target in 720p native crop without saturating heavy models
             elif not has_targets:
-                eff_k = min_k if empty_det_streak < 8 else (2 if empty_det_streak < 24 else max(3, base_k))
+                eff_k = 1 if empty_det_streak < 8 else (2 if empty_det_streak < 24 else max(3, base_k))
             else:
                 servo_resting = (servo is None) or servo.state_label.startswith("REST")
                 fast_motion = abs(euro_pan.velocity) > 10.0 or abs(euro_tilt.velocity) > 8.0
                 if fast_motion:
-                    eff_k = min_k
+                    eff_k = 1
                 elif servo_resting and abs(euro_pan.velocity) < 3.5:
                     eff_k = max(base_k, 3)
                 else:
                     eff_k = base_k
 
-            can_submit = (frames_since_det >= eff_k) and (
-                (is_gil_free and eff_k == 1) or (not det_worker.busy)
-            )
+            can_submit = (frames_since_det >= eff_k) and ((eff_k == 1) or (not det_worker.busy))
             if can_submit:
                 det_lores = lores_bgr if lores_bgr is not None else main_bgr
-                det_worker.submit(f_seq, t_cap, det_lores, main_bgr, lux=lux, fovea_xy=fovea_xy)
-                det_submit_count += 1
-                if fovea_xy is not None:
-                    fovea_cooldown = 3
+                det_worker.submit(f_seq, t_cap, det_lores, lux=lux)
                 frames_since_det = 0
-                # Only wait inline if using a super-light <12ms model; for 320x576 (~25ms), pipeline asynchronously!
-                if (not is_gil_free) and fresh_det is None and (0.0 < det_ms_ema <= 12.5):
-                    res_seq, fresh_det = det_worker.wait_result(res_seq, timeout=0.013)
-                    if fresh_det is not None and fresh_det[0] < discard_det_before_seq:
-                        fresh_det = None
 
             frames_since_det += 1
 
             # 4. Update SpeakerFastTracker (ego-aligning 1-frame async detections) OR predict_only()
             if fresh_det is not None:
-                _, det_t_cap, dets_xywh, det_ms, used_fovea = fresh_det
-                if used_fovea and dets_xywh:
-                    fovea_hits += 1
+                _, det_t_cap, dets_xywh, det_ms = fresh_det
                 det_ms_ema = det_ms if det_ms_ema <= 0 else (0.85 * det_ms_ema + 0.15 * det_ms)
                 ai_ts.append(time.monotonic())
                 cached_detections = dets_xywh
@@ -521,7 +465,7 @@ def main() -> None:
             prev_reid_urgent = reid_urgent
             sem_submit_dt = (
                 0.28
-                if (framing_mode == "group" and sem_snap.hold_action is None and sem_snap.hand_landmarks_2d is None)
+                if (framing_mode == "group" and sem_snap.hold_action is None and sem_snap.gesture_raw == "NONE")
                 else 0.065
             )
             if sem_worker is not None and (urgent_edge or (now_sub - last_sem_submit_t) >= sem_submit_dt):
@@ -596,9 +540,9 @@ def main() -> None:
             need_stream_push = bool(stream) and ((now - last_stream_push_t) >= stream_push_interval)
             if show_preview or need_stream_push:
                 cur_tracker_label = (
-                    "FastTracker-CG+OSNet+SFace"
+                    "FastTracker-CG+OSNet"
                     if (framing_mode == "speaker" and sem_worker is not None)
-                    else "FastTracker-CG (Turbo/No-ReID)"
+                    else "FastTracker-CG (Group)"
                 )
                 hud_prefix = f"Pipeline:{pipeline_fps:4.1f} FPS | AI:{ai_fps:4.1f} FPS | People:{n_people}"
                 use_cap_banner = bool(cap_banner_text and now < cap_banner_until and cap_banner_until >= sem_snap.banner_until)
@@ -631,8 +575,6 @@ def main() -> None:
                     "grace_rem": sem_snap.grace_rem,
                     "grace_sec": sem_snap.grace_sec,
                     "owner_tid": sem_snap.owner_tid,
-                    "hand_landmarks_2d": sem_snap.hand_landmarks_2d,
-                    "hand2_landmarks_2d": sem_snap.hand2_landmarks_2d,
                     "palm_center": sem_snap.palm_center,
                     "palm_size": sem_snap.palm_size,
                     "banner_text": eff_banner_text,
@@ -657,8 +599,6 @@ def main() -> None:
                         "framing_mode": framing_mode,
                         "locked_id": tracker.locked_id,
                         "tracked_people": n_people,
-                        "fovea_active": fovea_active,
-                        "fovea_recoveries": fovea_hits,
                         "clahe": det_worker.clahe_active,
                         "lux": round(lux, 1),
                         "semantic_enabled": sem_worker is not None,
@@ -668,7 +608,6 @@ def main() -> None:
                         "reid_state": sem_snap.reid_state,
                         "occ_state": sem_snap.occ_state,
                         "reid_sim": round(sem_snap.reid_sim, 3),
-                        "reid_face_sim": round(sem_snap.reid_face_sim, 3),
                         "reid_body_sim": round(sem_snap.reid_body_sim, 3),
                         "gesture_raw": sem_snap.gesture_raw,
                         "hold_gesture": sem_snap.hold_gesture,
@@ -719,8 +658,6 @@ def main() -> None:
 
     finally:
         stop.set()
-        if browser_timer is not None:
-            browser_timer.cancel()
         frame_slot.close()
         if sem_worker is not None:
             sem_worker.close()

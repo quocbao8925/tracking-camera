@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,16 +23,8 @@ def resolve_default_model() -> str:
 
 
 def parse_args():
-    default_ncnn_threads = 2
-    default_sem_threads = 2 if (os.cpu_count() or 4) > 4 else 1
-
     p = argparse.ArgumentParser(description=APP_DOC)
     p.add_argument("--model", default=resolve_default_model(), help="NCNN model directory (default: model_occ_320x576)")
-    p.add_argument("--camera-backend", choices=("auto", "picamera2", "rpicam", "opencv"), default="auto")
-    p.add_argument("--camera-index", type=int, default=0, help="OpenCV camera device index for local webcam testing")
-    p.add_argument("--video-source", default=None, help="Optional video file path for offline OpenCV testing")
-    p.add_argument("--camera-exposure", type=float, default=None, help="Optional manual OpenCV exposure (Windows defaults to -6 + gain for full 30 FPS)")
-    p.add_argument("--mirror", action="store_true", help="Horizontally flip camera frames (mirror mode for local webcam)")
     p.add_argument(
         "--fov-mode",
         choices=("natural", "wide"),
@@ -56,34 +47,26 @@ def parse_args():
     p.add_argument("--no-auto-zoom", action="store_false", dest="auto_zoom", help="Disable smart lossless 720p digital zoom")
     p.add_argument("--max-zoom", type=float, default=1.45, help="Gentle lossless digital zoom factor on stream (default: 1.45x)")
     p.add_argument("--hide-boxes", action="store_false", dest="show_boxes", help="Hide bounding boxes & HUD overlays on stream")
-    p.add_argument("--enable-fovea", action="store_true", dest="enable_fovea", help="Force 720p Fovea + SAHI scan ON (default: OFF in GROUP Turbo mode; auto-ON in SPEAKER mode when det <= 20ms)")
-    p.add_argument("--no-fovea", action="store_false", dest="enable_fovea", help="Disable 720p Fovea + SAHI scan")
-    p.set_defaults(enable_fovea=None)
     p.add_argument("--no-clahe", action="store_false", dest="enable_clahe", help="Disable automatic dim/backlight CLAHE")
     p.add_argument("--conf", type=float, default=0.18, help="Low detector collection floor for Stage-2 continuation of confirmed tracks")
     p.add_argument("--det-thresh", type=float, default=0.35, help="High-confidence threshold to reject non-person objects")
     p.add_argument("--nms-iou", type=float, default=0.60)
-    p.add_argument("--ncnn-threads", type=int, default=default_ncnn_threads, help="NCNN inference threads (2 on RPi5, 4 on desktop)")
-    p.add_argument("--in-process-detector", action="store_true", dest="in_process_detector", help="Run NCNN in-process thread instead of GIL-free child process")
-    p.set_defaults(in_process_detector=(os.name == "nt"))
-    p.add_argument("--enable-semantic", action="store_true", dest="enable_semantic", help="Enable MediaPipe Gesture (3.0s Lock/Unlock + 2.0s Peace-Sign Capture) + Lazy Hybrid Face/OSNet Re-ID")
-    p.add_argument("--no-semantic", action="store_false", dest="enable_semantic", help="Disable MediaPipe Gesture + Re-ID worker")
+    p.add_argument("--ncnn-threads", type=int, default=2, help="NCNN inference threads on Cores {2, 3} (default: 2)")
+    p.add_argument("--enable-semantic", action="store_true", dest="enable_semantic", help="Enable MediaPipe Gesture (3.0s Lock/Unlock + 2.0s Peace-Sign Capture) + Lazy OSNet x0.25 Re-ID")
+    p.add_argument("--no-semantic", action="store_false", dest="enable_semantic", help="Disable MediaPipe Gesture + OSNet Re-ID worker")
     p.set_defaults(enable_semantic=(ROOT / "models_semantic").is_dir())
-    p.add_argument("--semantic-dir", default=str(ROOT / "models_semantic"), help="Directory containing MediaPipe, YuNet, SFace, and OSNet ONNX models")
+    p.add_argument("--semantic-dir", default=str(ROOT / "models_semantic"), help="Directory containing MediaPipe and OSNet x0.25 ONNX models")
     p.add_argument("--gesture-hold-sec", type=float, default=3.0, help="Seconds a hand gesture must be held steadily before triggering Lock/Unlock (default: 3.0s)")
     p.add_argument("--capture-hold-sec", type=float, default=2.0, help="Seconds a Peace-Sign (2 fingers) gesture must be held to capture a photo (default: 2.0s)")
     p.add_argument("--gesture-grace-sec", type=float, default=1.0, help="Pause buffer seconds before resetting an interrupted gesture hold (default: 1.0s)")
     p.add_argument("--gesture-cooldown-sec", type=float, default=2.5, help="Cooldown seconds after a gesture triggers (default: 2.5s)")
-    p.add_argument("--group-hand-hz", type=float, default=3.0, help="Idle gesture wakeup scan rate in GROUP mode (Hz, default: 3.0; bursts to 13 Hz when a hand appears)")
-    p.add_argument("--semantic-threads", type=int, default=default_sem_threads, help="ONNXRuntime intra-op threads for MediaPipe + OSNet")
+    p.add_argument("--group-hand-hz", type=float, default=3.0, help="Idle gesture wakeup scan rate in GROUP mode (Hz, default: 3.0; bursts to 10 Hz when a gesture appears)")
+    p.add_argument("--semantic-threads", type=int, default=1, help="ONNXRuntime intra-op threads for MediaPipe + OSNet (default: 1)")
     p.add_argument("--no-pin-cores", action="store_false", dest="pin_cores", help="Disable per-thread CPU core affinity")
     p.add_argument("--show", action="store_true", help="Display annotated preview on the Pi desktop")
     p.add_argument("--stream", action="store_true", help="Serve live annotated MJPEG + telemetry web UI")
     p.add_argument("--stream-host", default="0.0.0.0")
-    p.add_argument("--stream-port", type=int, default=(8090 if os.name == "nt" else 8080), help="HTTP stream port (8080 on RPi5, 8090 on Windows)")
-    p.add_argument("--open-browser", action="store_true", dest="open_browser", help="Auto-open live stream URL in browser when --stream starts (default: ON on Windows, OFF on Linux/Pi)")
-    p.add_argument("--no-open-browser", action="store_false", dest="open_browser", help="Disable auto-opening browser when --stream starts")
-    p.set_defaults(open_browser=(os.name == "nt"))
+    p.add_argument("--stream-port", type=int, default=8080, help="HTTP stream port (default: 8080)")
     p.add_argument("--stream-fps", type=float, default=24, help="Maximum annotated JPEG stream FPS")
     p.add_argument("--stream-quality", type=int, default=70)
     p.add_argument("--capture-dir", default=str(ROOT / "captures"), help="Directory to save debug captures (_hud.jpg, _raw.jpg, .json)")

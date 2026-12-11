@@ -24,7 +24,7 @@ from stabilizer_pid import ServoPoseHistory
 from .app import main
 from .camera import CameraCaptureThread
 from .config import parse_args, resolve_default_model
-from .detector import DetectorWorkerProcess, DetectorWorkerThread, YoloNcnnFast, select_fovea_target
+from .detector import DetectorWorkerProcess, YoloNcnnFast
 from .semantic import SemanticSnapshot, SemanticWorkerThread
 from .servo import Pca9685, ServoThread
 from .stream import MjpegStream
@@ -33,7 +33,6 @@ from .system import LatestSlot, parse_model_imgsz, pin_current_thread, read_cpu_
 __all__ = [
     "CameraCaptureThread",
     "DetectorWorkerProcess",
-    "DetectorWorkerThread",
     "LatestSlot",
     "MjpegStream",
     "Pca9685",
@@ -48,5 +47,4 @@ __all__ = [
     "pin_current_thread",
     "read_cpu_temp_c",
     "resolve_default_model",
-    "select_fovea_target",
 ]

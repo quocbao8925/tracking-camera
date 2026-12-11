@@ -1,4 +1,4 @@
-"""Async MediaPipe hand gesture recognition and Hybrid Face (YuNet/SFace) + Body (OSNet) Re-ID."""
+"""Async MediaPipe hand gesture recognition (5-finger Lock/Unlock, 2-finger Capture) and OSNet x0.25 body Re-ID."""
 
 from __future__ import annotations
 
@@ -17,15 +17,6 @@ import onnxruntime as ort
 ort.set_default_logger_severity(3)
 
 from .system import LatestSlot, pin_current_thread
-
-HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
-    (0, 1), (1, 2), (2, 3), (3, 4),
-    (0, 5), (5, 6), (6, 7), (7, 8),
-    (5, 9), (9, 10), (10, 11), (11, 12),
-    (9, 13), (13, 14), (14, 15), (15, 16),
-    (13, 17), (17, 18), (18, 19), (19, 20),
-    (0, 17),
-)
 
 PALM_LANDMARK_IDS: tuple[int, ...] = (0, 5, 9, 13, 17, 1, 2)
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -288,10 +279,9 @@ class MediaPipeHandRecognizer:
         palms: np.ndarray,
         open_hands: list[dict],
         peace_hands: list[dict],
-        best_hand: dict | None,
         max_hands: int = 2,
         offset_xy: tuple[float, float] = (0.0, 0.0),
-    ) -> dict | None:
+    ) -> None:
         ox, oy = offset_xy
         for palm in palms[:3]:
             if ox != 0.0 or oy != 0.0:
@@ -307,8 +297,6 @@ class MediaPipeHandRecognizer:
             hand = self.estimate_hand(image_bgr, palm_full, conf_thresh=0.55)
             if hand is None:
                 continue
-            if best_hand is None:
-                best_hand = hand
             gesture = classify_hand_gesture(hand["landmarks_2d"], hand["world_3d"])
             if gesture == "OPEN_PALM":
                 if self._is_distinct_hand(open_hands, hand) and len(open_hands) < max_hands:
@@ -318,7 +306,6 @@ class MediaPipeHandRecognizer:
             elif gesture == "PEACE_SIGN":
                 if self._is_distinct_hand(peace_hands, hand) and len(peace_hands) < max_hands:
                     peace_hands.append(hand)
-        return best_hand
 
     def _search_person_roi(
         self,
@@ -326,14 +313,14 @@ class MediaPipeHandRecognizer:
         active_tracks: list[tuple[int, list[float], float, bool]],
         locked_id: int | None,
         max_hands: int = 2,
-    ) -> tuple[list[dict], list[dict], dict | None]:
+    ) -> tuple[list[dict], list[dict]]:
         """Run one person-guided upper-body ROI palm search per tick for medium/far/dim targets."""
         h, w = image_bgr.shape[:2]
         live = [t for t in active_tracks if not t[3]]
         dim_scene = float(image_bgr[::16, ::16, 1].mean()) < 72.0
         cands = [t for t in live if dim_scene or (t[1][2] - t[1][0]) < 0.78 * w or (t[1][3] - t[1][1]) < 0.88 * h]
         if not cands:
-            return [], [], None
+            return [], []
 
         chosen = None
         if locked_id is not None:
@@ -353,7 +340,7 @@ class MediaPipeHandRecognizer:
         rw, rh = rx2 - rx1, ry2 - ry1
         max_area_frac = 0.96 if dim_scene else 0.85
         if rw < 48 or rh < 48 or (rw * rh) >= max_area_frac * float(w * h):
-            return [], [], None
+            return [], []
 
         roi_bgr = image_bgr[ry1:ry2, rx1:rx2]
         if float(roi_bgr[::8, ::8, 1].mean()) < 72.0:
@@ -365,14 +352,14 @@ class MediaPipeHandRecognizer:
 
         roi_palms = self.detect_palms(roi_in, score_thresh=0.35, nms_thresh=0.30)
         if len(roi_palms) == 0:
-            return [], [], None
+            return [], []
 
         open_hands: list[dict] = []
         peace_hands: list[dict] = []
-        best_hand = self._collect_gestures(
-            image_bgr, roi_palms, open_hands, peace_hands, None, max_hands=max_hands, offset_xy=(float(rx1), float(ry1))
+        self._collect_gestures(
+            image_bgr, roi_palms, open_hands, peace_hands, max_hands=max_hands, offset_xy=(float(rx1), float(ry1))
         )
-        return open_hands, peace_hands, best_hand
+        return open_hands, peace_hands
 
     def detect_hands(
         self,
@@ -388,30 +375,29 @@ class MediaPipeHandRecognizer:
             hand = self.estimate_hand(image_bgr, self._cached_palm, conf_thresh=0.55)
             if hand is not None:
                 gesture = classify_hand_gesture(hand["landmarks_2d"], hand["world_3d"])
-                self._cached_palm = self._hand_to_palm_row(hand)
-                self._bypass_ticks += 1
-                return hand, gesture, None
+                if gesture != "NONE":
+                    self._cached_palm = self._hand_to_palm_row(hand)
+                    self._bypass_ticks += 1
+                    return hand, gesture, None
             self.reset_cache()
 
         open_hands: list[dict] = []
         peace_hands: list[dict] = []
-        best_hand: dict | None = None
         if light_idle:
             self._idle_scan_toggle ^= 1
             if self._idle_scan_toggle == 1 and active_tracks:
-                roi_open, roi_peace, roi_best = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=2)
+                roi_open, roi_peace = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=2)
                 open_hands.extend(roi_open[:2])
                 peace_hands.extend(roi_peace[:2])
-                best_hand = roi_best
             else:
                 palms = self.detect_palms(image_bgr, score_thresh=0.38, nms_thresh=0.30)
-                best_hand = self._collect_gestures(image_bgr, palms, open_hands, peace_hands, None, max_hands=2)
+                self._collect_gestures(image_bgr, palms, open_hands, peace_hands, max_hands=2)
         else:
             palms = self.detect_palms(image_bgr, score_thresh=0.38, nms_thresh=0.30)
-            best_hand = self._collect_gestures(image_bgr, palms, open_hands, peace_hands, None, max_hands=2)
+            self._collect_gestures(image_bgr, palms, open_hands, peace_hands, max_hands=2)
 
             if active_tracks and ((len(open_hands) == 0 and len(peace_hands) == 0) or (check_two_palms and len(open_hands) < 2)):
-                roi_open, roi_peace, roi_best = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=2)
+                roi_open, roi_peace = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=2)
                 for rh in roi_open:
                     if self._is_distinct_hand(open_hands, rh):
                         open_hands.append(rh)
@@ -420,8 +406,6 @@ class MediaPipeHandRecognizer:
                 for ph in roi_peace:
                     if self._is_distinct_hand(peace_hands, ph) and len(peace_hands) < 2:
                         peace_hands.append(ph)
-                if best_hand is None:
-                    best_hand = roi_best
 
         if len(open_hands) >= 2:
             self._cached_palm = self._hand_to_palm_row(open_hands[0])
@@ -438,12 +422,8 @@ class MediaPipeHandRecognizer:
             self._bypass_ticks = 0
             return peace_hands[0], "PEACE_SIGN", None
 
-        if best_hand is not None:
-            self._cached_palm = self._hand_to_palm_row(best_hand)
-            self._bypass_ticks = 0
-        else:
-            self.reset_cache()
-        return best_hand, "NONE", None
+        self.reset_cache()
+        return None, "NONE", None
 
 
 def classify_hand_gesture(landmarks_2d: np.ndarray, world_3d: np.ndarray | None = None) -> str:
@@ -545,26 +525,17 @@ def match_hand_to_track(
     return None
 
 
-class HybridReIDEngine:
-    """Dual biometric feature extractor: YuNet+SFace (128-D face) & OSNet x0.25 (512-D body)."""
+class OSNetReIDEngine:
+    """Lightweight OSNet x0.25 body appearance Re-ID extractor (512-D L2-normalized embedding)."""
 
     def __init__(self, model_dir: Path, num_threads: int = 2) -> None:
-        yunet_path = model_dir / "face_detection_yunet_2023mar.onnx"
-        sface_path = model_dir / "face_recognition_sface_2021dec.onnx"
         osnet_path = model_dir / "osnet_x0_25_msmt17.onnx"
-        for p in (yunet_path, sface_path, osnet_path):
-            if not p.is_file():
-                raise FileNotFoundError(f"Missing Re-ID model: {p}")
+        if not osnet_path.is_file():
+            raise FileNotFoundError(f"Missing Re-ID model: {osnet_path}")
 
-        self.face_det = cv2.FaceDetectorYN.create(
-            str(yunet_path), "", (160, 160), score_threshold=0.40, nms_threshold=0.30, top_k=5
-        )
-        self.face_rec = cv2.FaceRecognizerSF.create(str(sface_path), "")
         self.osnet_sess = _make_ort_session(osnet_path, num_threads)
         self.osnet_in_name = self.osnet_sess.get_inputs()[0].name
         self.osnet_out_name = self.osnet_sess.get_outputs()[0].name
-        self._face_clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(4, 4))
-        self._face_lock = threading.Lock()
 
     def extract_body(self, frame_bgr: np.ndarray, bbox: list[float]) -> np.ndarray | None:
         """Extract 512-D L2-normalized OSNet appearance embedding from person crop."""
@@ -584,140 +555,27 @@ class HybridReIDEngine:
         emb = self.osnet_sess.run([self.osnet_out_name], {self.osnet_in_name: blob})[0]
         return _l2_normalize(emb)
 
-    def extract_face(self, frame_bgr: np.ndarray, bbox: list[float]) -> tuple[np.ndarray | None, float]:
-        """Extract 128-D L2-normalized SFace embedding from upper head region using YuNet alignment."""
-        h, w = frame_bgr.shape[:2]
-        bw = max(1.0, float(bbox[2] - bbox[0]))
-        bh = max(1.0, float(bbox[3] - bbox[1]))
-        ar = bh / bw
-        head_y_ratio = 0.85 if ar < 1.35 else 0.58
-        x_pad_ratio = 0.04 if ar < 1.35 else 0.12
-        x1 = max(0, int(round(bbox[0] - x_pad_ratio * bw)))
-        x2 = min(w, int(round(bbox[2] + x_pad_ratio * bw)))
-        y1 = max(0, int(round(bbox[1] - 0.05 * bh)))
-        y2 = min(h, int(round(bbox[1] + head_y_ratio * bh)))
-        cw, ch = x2 - x1, y2 - y1
-        if cw < 24 or ch < 24:
-            return None, 0.0
-
-        orig_crop = np.ascontiguousarray(frame_bgr[y1:y2, x1:x2])
-        max_dim = max(cw, ch)
-        if max_dim > 240:
-            s = 240.0 / float(max_dim)
-            rw, rh = max(24, int(round(cw * s))), max(24, int(round(ch * s)))
-            head_crop = cv2.resize(orig_crop, (rw, rh), interpolation=cv2.INTER_AREA)
-        else:
-            s = 1.0
-            rw, rh = cw, ch
-            head_crop = orig_crop
-
-        with self._face_lock:
-            self.face_det.setInputSize((rw, rh))
-            _, faces = self.face_det.detect(head_crop)
-            best_face = None
-            face_score = 0.0
-            if faces is not None and len(faces) > 0:
-                best_face = faces[int(np.argmax(faces[:, -1]))]
-                face_score = float(best_face[-1])
-
-            if face_score < 0.48:
-                ycrcb = cv2.cvtColor(head_crop, cv2.COLOR_BGR2YCrCb)
-                ycrcb[:, :, 0] = self._face_clahe.apply(ycrcb[:, :, 0])
-                clahe_crop = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
-                _, faces_c = self.face_det.detect(clahe_crop)
-                if faces_c is not None and len(faces_c) > 0:
-                    cand = faces_c[int(np.argmax(faces_c[:, -1]))]
-                    if float(cand[-1]) > face_score:
-                        best_face = cand
-                        face_score = float(cand[-1])
-
-            if best_face is None or face_score < 0.45:
-                return None, face_score
-            best_face_orig = best_face.copy()
-            if s != 1.0:
-                best_face_orig[:14] /= float(s)
-            aligned = self.face_rec.alignCrop(orig_crop, best_face_orig)
-            feat = self.face_rec.feature(aligned)
-
-        return _l2_normalize(feat), face_score
-
-    def extract_both(
-        self, frame_bgr: np.ndarray, bbox: list[float], include_face: bool = True
-    ) -> tuple[np.ndarray | None, np.ndarray | None, float]:
-        face_vec, face_score = self.extract_face(frame_bgr, bbox) if include_face else (None, 0.0)
-        body_vec = self.extract_body(frame_bgr, bbox)
-        return face_vec, body_vec, face_score
-
-
-def extract_torso_hs_hist(frame_bgr: np.ndarray, bbox: list[float]) -> np.ndarray | None:
-    """Extract fast (<0.15ms) L1-normalized 16x8 Hue-Saturation histogram on upper torso [18%..55% H, 20%..80% W]."""
-    h, w = frame_bgr.shape[:2]
-    bw = max(1.0, float(bbox[2] - bbox[0]))
-    bh = max(1.0, float(bbox[3] - bbox[1]))
-    x1 = max(0, min(w - 1, int(round(bbox[0] + 0.20 * bw))))
-    x2 = max(0, min(w, int(round(bbox[0] + 0.80 * bw))))
-    y1 = max(0, min(h - 1, int(round(bbox[1] + 0.18 * bh))))
-    y2 = max(0, min(h, int(round(bbox[1] + 0.55 * bh))))
-    if (x2 - x1) < 12 or (y2 - y1) < 12:
-        return None
-    patch = cv2.resize(frame_bgr[y1:y2, x1:x2], (48, 48), interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([0, 20, 30], dtype=np.uint8), np.array([180, 255, 245], dtype=np.uint8))
-    if int(cv2.countNonZero(mask)) < 180:
-        mask = None
-    hist = cv2.calcHist([hsv], [0, 1], mask, [16, 8], [0, 180, 0, 256]).astype(np.float32)
-    s = float(hist.sum())
-    if s < 1e-5:
-        return None
-    return hist / s
-
-
-def hist_bhattacharyya(h1: np.ndarray | None, h2: np.ndarray | None) -> float:
-    """Return Bhattacharyya distance in [0, 1] between two normalized H-S histograms."""
-    if h1 is None or h2 is None:
-        return 0.0
-    return float(cv2.compareHist(h1, h2, cv2.HISTCMP_BHATTACHARYYA))
-
 
 class SpeakerIdentityGallery:
-    """Immutable Anchor Gallery + Quality-Gated dynamic slots for anti-hijack speaker Re-ID."""
+    """Immutable Anchor Gallery + Quality-Gated dynamic slots for OSNet body speaker Re-ID."""
 
     def __init__(self) -> None:
-        self.anchor_face: np.ndarray | None = None
         self.anchor_body: np.ndarray | None = None
-        self.anchor_face_score: float = 0.0
-        self.anchor_torso_hist: np.ndarray | None = None
-        self.dyn_faces: deque[np.ndarray] = deque(maxlen=4)
         self.dyn_bodies: deque[np.ndarray] = deque(maxlen=6)
         self.enrolled = False
         self.enrolled_at = 0.0
         self.last_refresh_at = 0.0
 
-    def enroll(
-        self,
-        face_vec: np.ndarray | None,
-        body_vec: np.ndarray | None,
-        now: float,
-        face_score: float = 0.0,
-        torso_hist: np.ndarray | None = None,
-    ) -> bool:
-        self.dyn_faces.clear()
+    def enroll(self, body_vec: np.ndarray | None, now: float) -> bool:
         self.dyn_bodies.clear()
-        self.anchor_face = face_vec
         self.anchor_body = body_vec
-        self.anchor_face_score = float(face_score) if face_vec is not None else 0.0
-        self.anchor_torso_hist = torso_hist
-        self.enrolled = (face_vec is not None) or (body_vec is not None)
+        self.enrolled = body_vec is not None
         self.enrolled_at = now
         self.last_refresh_at = now
         return self.enrolled
 
     def clear(self) -> None:
-        self.anchor_face = None
         self.anchor_body = None
-        self.anchor_face_score = 0.0
-        self.anchor_torso_hist = None
-        self.dyn_faces.clear()
         self.dyn_bodies.clear()
         self.enrolled = False
         self.enrolled_at = 0.0
@@ -725,112 +583,32 @@ class SpeakerIdentityGallery:
 
     def maybe_refresh(
         self,
-        face_vec: np.ndarray | None,
         body_vec: np.ndarray | None,
         now: float,
         isolated_track: bool = False,
-        face_score: float = 0.0,
         verified_ok: bool = True,
     ) -> None:
-        if not self.enrolled or not verified_ok:
+        if not self.enrolled or not verified_ok or body_vec is None:
             return
         self.last_refresh_at = now
-        body_anchor_sim = (
-            float(np.dot(body_vec, self.anchor_body))
-            if (body_vec is not None and self.anchor_body is not None)
-            else 0.0
-        )
-        body_gal_sim = body_anchor_sim
-        if body_vec is not None and self.anchor_body is not None:
-            body_gal_sim = max(float(np.dot(body_vec, r)) for r in (self.anchor_body, *self.dyn_bodies))
+        if self.anchor_body is None:
+            self.anchor_body = body_vec
+            return
+        body_anchor_sim = float(np.dot(body_vec, self.anchor_body))
+        body_gal_sim = max(float(np.dot(body_vec, r)) for r in (self.anchor_body, *self.dyn_bodies))
+        if body_anchor_sim >= 0.65 or (
+            isolated_track and body_gal_sim >= 0.65 and body_anchor_sim >= 0.50
+        ):
+            self.dyn_bodies.append(body_vec)
 
-        if body_vec is not None:
-            if self.anchor_body is None:
-                self.anchor_body = body_vec
-            elif body_anchor_sim >= 0.65 or (
-                isolated_track and body_gal_sim >= 0.65 and body_anchor_sim >= 0.50
-            ):
-                self.dyn_bodies.append(body_vec)
-
-        if face_vec is not None:
-            face_clean = (face_score <= 0.0) or (face_score >= 0.62)
-            if self.anchor_face is None:
-                if face_clean and (self.anchor_body is None or body_anchor_sim >= 0.72):
-                    self.anchor_face = face_vec
-                    self.anchor_face_score = float(face_score) if face_score > 0.0 else 0.75
-            elif (
-                0.0 < self.anchor_face_score < 0.62
-                and isolated_track
-                and face_score >= 0.72
-                and body_anchor_sim >= 0.78
-            ):
-                # Safely upgrade a degraded initial face anchor once a clear solo frontal view appears
-                self.anchor_face = face_vec
-                self.anchor_face_score = float(face_score)
-            elif face_clean and (
-                float(np.dot(face_vec, self.anchor_face)) >= 0.35
-                or (
-                    isolated_track
-                    and face_score >= 0.65
-                    and body_gal_sim >= 0.65
-                    and body_anchor_sim >= 0.50
-                )
-            ):
-                self.dyn_faces.append(face_vec)
-
-    def score(
-        self,
-        face_vec: np.ndarray | None,
-        body_vec: np.ndarray | None,
-        face_score: float = 1.0,
-    ) -> tuple[float, float | None, float | None, bool]:
+    def score(self, body_vec: np.ndarray | None) -> tuple[float, float | None, bool]:
         """Compute calibrated similarity [0, 1] and binary identity verification decision."""
-        if not self.enrolled:
-            return 0.0, None, None, False
-
-        face_sim: float | None = None
-        if face_vec is not None and self.anchor_face is not None:
-            refs = [self.anchor_face, *self.dyn_faces]
-            face_sim = max(float(np.dot(face_vec, r)) for r in refs)
-
-        body_sim: float | None = None
-        if body_vec is not None and self.anchor_body is not None:
-            refs = [self.anchor_body, *self.dyn_bodies]
-            body_sim = max(float(np.dot(body_vec, r)) for r in refs)
-
-        if face_sim is not None and body_sim is not None:
-            face_n = max(0.0, min(1.0, (face_sim - 0.15) / 0.50))
-            body_n = max(0.0, min(1.0, (body_sim - 0.35) / 0.50))
-            face_degraded = (0.0 < float(face_score) < 0.62) or (0.0 < self.anchor_face_score < 0.62)
-            if face_degraded:
-                fused = 0.35 * face_n + 0.65 * body_n
-                matched = (
-                    (face_sim >= 0.34 and body_sim >= 0.50)
-                    or (face_sim >= 0.18 and body_sim >= 0.85)
-                    or (fused >= 0.60 and face_sim >= 0.22)
-                )
-                if face_sim < 0.16 or (face_sim < 0.25 and body_sim < 0.85):
-                    matched = False
-            else:
-                fused = 0.60 * face_n + 0.40 * body_n
-                matched = (
-                    (face_sim >= 0.36 and body_sim >= 0.50)
-                    or (face_sim >= 0.46 and body_sim >= 0.32)
-                    or (fused >= 0.56 and face_sim >= 0.28)
-                )
-                if face_sim < 0.25:
-                    matched = False
-            return float(fused), face_sim, body_sim, bool(matched)
-
-        if body_sim is not None:
-            body_n = max(0.0, min(1.0, (body_sim - 0.35) / 0.50))
-            return float(body_n), None, body_sim, bool(body_sim >= 0.62)
-
-        if face_sim is not None:
-            face_n = max(0.0, min(1.0, (face_sim - 0.15) / 0.50))
-            return float(face_n), face_sim, None, bool(face_sim >= 0.38)
-
-        return 0.0, None, None, False
+        if not self.enrolled or body_vec is None or self.anchor_body is None:
+            return 0.0, None, False
+        refs = [self.anchor_body, *self.dyn_bodies]
+        body_sim = max(float(np.dot(body_vec, r)) for r in refs)
+        body_n = max(0.0, min(1.0, (body_sim - 0.35) / 0.50))
+        return float(body_n), float(body_sim), bool(body_sim >= 0.62)
 
 
 @dataclass(frozen=True)
@@ -847,18 +625,14 @@ class SemanticSnapshot:
     grace_sec: float = 1.0
     cooldown_rem: float = 0.0
     owner_tid: int | None = None
-    hand_landmarks_2d: np.ndarray | None = None
-    hand2_landmarks_2d: np.ndarray | None = None
     palm_center: tuple[float, float] | None = None
     palm_size: float = 0.0
     hand_conf: float = 0.0
     reid_loaded: bool = False
     enrolled: bool = False
-    has_face_anchor: bool = False
     has_body_anchor: bool = False
     reid_state: str = "IDLE"
     reid_sim: float = 0.0
-    reid_face_sim: float = 0.0
     reid_body_sim: float = 0.0
     command_seq: int = 0
     command_type: str | None = None
@@ -875,7 +649,7 @@ class SemanticSnapshot:
 
 
 class SemanticWorkerThread(threading.Thread):
-    """Async MediaPipe Gesture (Pause-Grace FSM: Lock/Unlock + Peace-Sign Capture) + Hybrid Re-ID worker thread."""
+    """Async MediaPipe Gesture (Pause-Grace FSM: Lock/Unlock + Peace-Sign Capture) + OSNet x0.25 Re-ID worker thread."""
 
     def __init__(
         self,
@@ -910,7 +684,7 @@ class SemanticWorkerThread(threading.Thread):
         self.error: Exception | None = None
 
         self._hand_rec: MediaPipeHandRecognizer | None = None
-        self._reid_engine: HybridReIDEngine | None = None
+        self._reid_engine: OSNetReIDEngine | None = None
         self.gallery = SpeakerIdentityGallery()
 
         # Hold FSM state (pause-grace active accumulator)
@@ -939,13 +713,11 @@ class SemanticWorkerThread(threading.Thread):
         self._reid_confirm_hits = 0
         self._last_reid_search_t = 0.0
         self._last_audit_t = 0.0
-        self._last_hist_t = 0.0
         self._last_hand_t = 0.0
         self._last_hand_res: tuple[dict | None, str, dict | None] = (None, "NONE", None)
         self._hand_ms_ema = 0.0
         self._reid_ms_ema = 0.0
         self._reid_sim = 0.0
-        self._reid_face_sim = 0.0
         self._reid_body_sim = 0.0
         self._banner_text = ""
         self._banner_until = 0.0
@@ -954,15 +726,15 @@ class SemanticWorkerThread(threading.Thread):
     def reid_loaded(self) -> bool:
         return self._reid_engine is not None
 
-    def _ensure_reid_engine(self) -> HybridReIDEngine:
+    def _ensure_reid_engine(self) -> OSNetReIDEngine:
         if self._reid_engine is None:
             t0 = time.perf_counter()
-            engine = HybridReIDEngine(self.model_dir, num_threads=self.num_threads)
+            engine = OSNetReIDEngine(self.model_dir, num_threads=self.num_threads)
             dummy = np.zeros((240, 320, 3), dtype=np.uint8)
             engine.extract_body(dummy, [40.0, 20.0, 140.0, 220.0])
             self._reid_engine = engine
             print(
-                f"[Semantic] Lazy-loaded Hybrid Re-ID (YuNet+SFace+OSNet) in {(time.perf_counter() - t0) * 1000.0:.1f}ms",
+                f"[Semantic] Lazy-loaded OSNet x0.25 Re-ID in {(time.perf_counter() - t0) * 1000.0:.1f}ms",
                 flush=True,
             )
         return self._reid_engine
@@ -987,7 +759,6 @@ class SemanticWorkerThread(threading.Thread):
             self.gallery.clear()
             self._reset_hold()
             self._reid_sim = 0.0
-            self._reid_face_sim = 0.0
             self._reid_body_sim = 0.0
             self._enrolled_canonical_tid = None
             self._locked_missing_since = None
@@ -1031,7 +802,6 @@ class SemanticWorkerThread(threading.Thread):
         gesture: str,
         reid_state: str,
         sem_ms: float = 0.0,
-        hand2: dict | None = None,
     ) -> None:
         target_hold = self._target_hold_for_action(self._hold_action)
         if self._hold_action is not None:
@@ -1071,18 +841,14 @@ class SemanticWorkerThread(threading.Thread):
             grace_sec=self.grace_sec,
             cooldown_rem=cooldown_rem,
             owner_tid=self._hold_owner_tid,
-            hand_landmarks_2d=hand["landmarks_2d"] if hand is not None else None,
-            hand2_landmarks_2d=hand2["landmarks_2d"] if hand2 is not None else None,
             palm_center=vis_palm_center,
             palm_size=vis_palm_size,
             hand_conf=hand["conf"] if hand is not None else 0.0,
             reid_loaded=(self._reid_engine is not None),
             enrolled=self.gallery.enrolled,
-            has_face_anchor=(self.gallery.anchor_face is not None),
             has_body_anchor=(self.gallery.anchor_body is not None),
             reid_state=reid_state,
             reid_sim=self._reid_sim,
-            reid_face_sim=self._reid_face_sim,
             reid_body_sim=self._reid_body_sim,
             command_seq=self._command_seq,
             command_type=self._command_type,
@@ -1231,17 +997,15 @@ class SemanticWorkerThread(threading.Thread):
                 return None
             reid_engine = self._ensure_reid_engine()
             t0 = time.perf_counter()
-            face_vec, body_vec, face_score = reid_engine.extract_both(frame_bgr, box, include_face=True)
-            torso_hist = extract_torso_hs_hist(frame_bgr, box)
+            body_vec = reid_engine.extract_body(frame_bgr, box)
             reid_ms = (time.perf_counter() - t0) * 1000.0
             self._reid_ms_ema = reid_ms if self._reid_ms_ema <= 0.0 else (0.75 * self._reid_ms_ema + 0.25 * reid_ms)
-            if not self.gallery.enroll(face_vec, body_vec, now, face_score=face_score, torso_hist=torso_hist):
+            if not self.gallery.enroll(body_vec, now):
                 self._reset_hold()
                 return None
 
             self._reid_sim = 1.0
-            self._reid_face_sim = 1.0 if face_vec is not None else 0.0
-            self._reid_body_sim = 1.0 if body_vec is not None else 0.0
+            self._reid_body_sim = 1.0
             self._command_seq += 1
             self._command_type = "ENROLL_LOCK"
             self._command_tid = int(target_tid)
@@ -1252,14 +1016,12 @@ class SemanticWorkerThread(threading.Thread):
             self._impostor_strikes = 0
             self._occ_state = "NONE"
             self._last_audit_t = now
-            self._last_hist_t = now
-            f_tag = f"Face+OSNet({face_score:.2f})" if face_vec is not None else "OSNet-Body"
-            self._banner_text = f"SPEAKER LOCKED [ID:{target_tid}] | {f_tag}"
+            self._banner_text = f"SPEAKER LOCKED [ID:{target_tid}] | OSNet"
             self._banner_until = now + 2.8
             self._cooldown_until = now + self.cooldown_sec
             self._reset_hold()
             print(
-                f"[Semantic] {gesture} {self.hold_sec:.1f}s -> Enrolled & Locked ID {target_tid} ({f_tag}, {reid_ms:.1f}ms)",
+                f"[Semantic] {gesture} {self.hold_sec:.1f}s -> Enrolled & Locked ID {target_tid} (OSNet, {reid_ms:.1f}ms)",
                 flush=True,
             )
             return "ENROLL_LOCK"
@@ -1267,7 +1029,6 @@ class SemanticWorkerThread(threading.Thread):
         # UNLOCK_GROUP -> Clear lock & smoothly return to GROUP framing mode
         self.gallery.clear()
         self._reid_sim = 0.0
-        self._reid_face_sim = 0.0
         self._reid_body_sim = 0.0
         self._reid_confirm_tid = None
         self._reid_confirm_hits = 0
@@ -1286,18 +1047,9 @@ class SemanticWorkerThread(threading.Thread):
         return "UNLOCK_GROUP"
 
     @staticmethod
-    def _is_strong_contradiction(
-        face_vec: np.ndarray | None,
-        face_score: float,
-        face_sim: float | None,
-        body_sim: float | None,
-    ) -> bool:
-        """True only when biometrics clearly belong to a different person (never fires on a solo back-turned speaker)."""
-        if face_vec is not None and face_score >= 0.62 and face_sim is not None and face_sim < 0.24:
-            return True
-        if body_sim is not None and body_sim < 0.48:
-            return True
-        return False
+    def _is_strong_contradiction(body_sim: float | None) -> bool:
+        """True only when OSNet body similarity clearly belongs to a different person."""
+        return body_sim is not None and body_sim < 0.48
 
     def _run_reid_triggers(
         self,
@@ -1308,7 +1060,7 @@ class SemanticWorkerThread(threading.Thread):
         locked_id: int | None,
         reid_urgent: bool,
     ) -> str:
-        """Execute Hybrid Re-ID: Missing Re-Acquire, Continuous Anti-Hijack Audit, Drift/Crossover Audit, & Refresh."""
+        """Execute OSNet Re-ID: Missing Re-Acquire, Continuous Anti-Hijack Audit, Crossover Audit, & Refresh."""
         if not self.gallery.enrolled or framing_mode != "speaker":
             self._occ_state = "NONE"
             self._impostor_strikes = 0
@@ -1336,18 +1088,18 @@ class SemanticWorkerThread(threading.Thread):
                 return "SEARCHING"
             self._last_reid_search_t = now
             t0 = time.perf_counter()
-            scored: list[tuple[int, float, float | None, float | None, bool, float]] = []
+            scored: list[tuple[int, float, float | None, bool]] = []
             for tid, bx, _, _ in live[:4]:
-                fv, bv, f_score = reid_engine.extract_both(frame_bgr, bx)
-                sim, fs, bs, ok = self.gallery.score(fv, bv, face_score=f_score)
-                scored.append((int(tid), sim, fs, bs, ok, f_score))
+                bv = reid_engine.extract_body(frame_bgr, bx)
+                sim, bs, ok = self.gallery.score(bv)
+                scored.append((int(tid), sim, bs, ok))
             reid_ms = (time.perf_counter() - t0) * 1000.0
             self._reid_ms_ema = reid_ms if self._reid_ms_ema <= 0.0 else (0.75 * self._reid_ms_ema + 0.25 * reid_ms)
 
-            scored.sort(key=lambda item: (item[4], item[1]), reverse=True)
-            best_tid, best_sim, best_fs, best_bs, best_ok, _ = scored[0]
+            scored.sort(key=lambda item: (item[3], item[1]), reverse=True)
+            best_tid, best_sim, best_bs, best_ok = scored[0]
             second_sim = scored[1][1] if len(scored) >= 2 else 0.0
-            second_ok = scored[1][4] if len(scored) >= 2 else False
+            second_ok = scored[1][3] if len(scored) >= 2 else False
             margin_ok = (len(scored) < 2) or (not second_ok) or ((best_sim - second_sim) >= 0.12)
 
             if best_ok and margin_ok:
@@ -1357,10 +1109,9 @@ class SemanticWorkerThread(threading.Thread):
                     self._reid_confirm_tid = best_tid
                     self._reid_confirm_hits = 1
                 strong_margin = (len(scored) < 2) or ((best_sim - second_sim) >= 0.12)
-                strong_match = strong_margin and ((best_sim >= 0.72) or (best_fs is not None and best_fs >= 0.50))
+                strong_match = strong_margin and (best_sim >= 0.72)
                 if self._reid_confirm_hits >= 2 or strong_match:
                     self._reid_sim = best_sim
-                    self._reid_face_sim = best_fs if best_fs is not None else 0.0
                     self._reid_body_sim = best_bs if best_bs is not None else 0.0
                     self._reid_seq += 1
                     self._reid_target_tid = best_tid
@@ -1387,17 +1138,9 @@ class SemanticWorkerThread(threading.Thread):
         others = [t for t in live if t[0] != locked_id]
         max_other_iou = max((_bbox_iou(lbox, t[1]) for t in others), default=0.0)
 
-        # Fast (<0.15ms) Upper-Torso H-S Appearance Drift Hint: wakes up SFace+OSNet audit immediately on shirt swap
-        drift_hint = False
-        if (not reid_urgent) and self.gallery.anchor_torso_hist is not None and (now - self._last_hist_t) >= 0.25:
-            self._last_hist_t = now
-            cur_hist = extract_torso_hs_hist(frame_bgr, lbox)
-            if hist_bhattacharyya(self.gallery.anchor_torso_hist, cur_hist) >= 0.52:
-                drift_hint = True
-
-        # Unified Anti-Hijack Audit (1.0 Hz when 2+ people, 2.0 Hz solo, or immediate on Crossover/Merge-Split/Drift)
+        # Unified Anti-Hijack Audit (1.0 Hz when 2+ people, 2.0 Hz solo, or immediate on Crossover/Merge-Split)
         periodic_interval = 1.0 if others else 2.0
-        due_urgent = (reid_urgent or drift_hint) and (now - self._last_audit_t) >= 0.55
+        due_urgent = reid_urgent and (now - self._last_audit_t) >= 0.55
         due_periodic = (now - self._last_audit_t) >= periodic_interval
 
         if not (due_urgent or due_periodic):
@@ -1408,53 +1151,41 @@ class SemanticWorkerThread(threading.Thread):
         self._last_audit_t = now
         self._audit_seq += 1
         t0 = time.perf_counter()
-        cur_f, cur_b, cur_fscore = reid_engine.extract_both(frame_bgr, lbox)
-        cur_sim, cur_fs, cur_bs, cur_ok = self.gallery.score(cur_f, cur_b, face_score=cur_fscore)
+        cur_b = reid_engine.extract_body(frame_bgr, lbox)
+        cur_sim, cur_bs, cur_ok = self.gallery.score(cur_b)
+        self._occ_state = "CROWD_OVERLAP" if max_other_iou >= 0.15 else "NONE"
 
-        # Update occlusion state telemetry from geometric + face visibility + appearance drift cues
-        if drift_hint and not cur_ok:
-            self._occ_state = "APPEARANCE_DRIFT"
-        elif cur_f is None or (0.0 < cur_fscore < 0.62):
-            self._occ_state = "FACE_OCCLUDED"
-        elif max_other_iou >= 0.15:
-            self._occ_state = "CROWD_OVERLAP"
-        else:
-            self._occ_state = "NONE"
-
-        # Fast path: locked track cleanly verified and no urgent crossover/drift audit requested
+        # Fast path: locked track cleanly verified and no urgent crossover audit requested
         if cur_ok and cur_sim >= 0.48 and not due_urgent:
             reid_ms = (time.perf_counter() - t0) * 1000.0
             self._reid_ms_ema = reid_ms if self._reid_ms_ema <= 0.0 else (0.75 * self._reid_ms_ema + 0.25 * reid_ms)
             self._impostor_strikes = 0
             self._reid_sim = cur_sim
-            self._reid_face_sim = cur_fs if cur_fs is not None else self._reid_face_sim
             self._reid_body_sim = cur_bs if cur_bs is not None else self._reid_body_sim
             if (now - self.gallery.last_refresh_at) >= 2.0 and lscore >= 0.58 and max_other_iou < 0.05:
                 self.gallery.maybe_refresh(
-                    cur_f,
                     cur_b,
                     now,
                     isolated_track=(len(live) == 1),
-                    face_score=cur_fscore,
                     verified_ok=True,
                 )
             return "LOCKED"
 
-        # Full Multi-Track Audit (triggered by Crossover/Merge-Split/Drift OR failed/low-confidence verification)
-        candidates: list[tuple[int, float, float | None, float | None, bool, float]] = [
-            (int(locked_id), cur_sim, cur_fs, cur_bs, cur_ok, cur_fscore)
+        # Full Multi-Track Audit (triggered by Crossover/Merge-Split OR failed/low-confidence verification)
+        candidates: list[tuple[int, float, float | None, bool]] = [
+            (int(locked_id), cur_sim, cur_bs, cur_ok)
         ]
         for o_tid, o_box, _, _ in others[:4]:
-            of, ob, o_fscore = reid_engine.extract_both(frame_bgr, o_box)
-            o_sim, o_fs, o_bs, o_ok = self.gallery.score(of, ob, face_score=o_fscore)
-            candidates.append((int(o_tid), o_sim, o_fs, o_bs, o_ok, o_fscore))
+            ob = reid_engine.extract_body(frame_bgr, o_box)
+            o_sim, o_bs, o_ok = self.gallery.score(ob)
+            candidates.append((int(o_tid), o_sim, o_bs, o_ok))
 
         reid_ms = (time.perf_counter() - t0) * 1000.0
         self._reid_ms_ema = reid_ms if self._reid_ms_ema <= 0.0 else (0.75 * self._reid_ms_ema + 0.25 * reid_ms)
-        candidates.sort(key=lambda item: (item[4], item[1]), reverse=True)
-        best_tid, best_sim, best_fs, best_bs, best_ok, _ = candidates[0]
+        candidates.sort(key=lambda item: (item[3], item[1]), reverse=True)
+        best_tid, best_sim, best_bs, best_ok = candidates[0]
         second_sim = candidates[1][1] if len(candidates) >= 2 else 0.0
-        second_ok = candidates[1][4] if len(candidates) >= 2 else False
+        second_ok = candidates[1][3] if len(candidates) >= 2 else False
 
         # Case A: Another track clearly matches the enrolled speaker -> immediately snap lock back!
         if (
@@ -1465,7 +1196,6 @@ class SemanticWorkerThread(threading.Thread):
         ):
             self._impostor_strikes = 0
             self._reid_sim = best_sim
-            self._reid_face_sim = best_fs if best_fs is not None else 0.0
             self._reid_body_sim = best_bs if best_bs is not None else 0.0
             self._reid_seq += 1
             self._reid_target_tid = int(best_tid)
@@ -1484,24 +1214,20 @@ class SemanticWorkerThread(threading.Thread):
         if cur_ok:
             self._impostor_strikes = 0
             self._reid_sim = cur_sim
-            self._reid_face_sim = cur_fs if cur_fs is not None else self._reid_face_sim
             self._reid_body_sim = cur_bs if cur_bs is not None else self._reid_body_sim
             if (now - self.gallery.last_refresh_at) >= 2.0 and lscore >= 0.58 and max_other_iou < 0.05:
                 self.gallery.maybe_refresh(
-                    cur_f,
                     cur_b,
                     now,
                     isolated_track=(len(live) == 1),
-                    face_score=cur_fscore,
                     verified_ok=True,
                 )
             return "AUDIT" if due_urgent else "LOCKED"
 
         # Case C: Locked track FAILED verification & no other track matched -> check for impostor hijack
         self._reid_sim = cur_sim
-        self._reid_face_sim = cur_fs if cur_fs is not None else 0.0
         self._reid_body_sim = cur_bs if cur_bs is not None else 0.0
-        if self._is_strong_contradiction(cur_f, cur_fscore, cur_fs, cur_bs):
+        if self._is_strong_contradiction(cur_bs):
             self._impostor_strikes += 1
             if self._impostor_strikes >= 2:
                 self._impostor_strikes = 0
@@ -1513,12 +1239,11 @@ class SemanticWorkerThread(threading.Thread):
                 self._banner_text = "IMPOSTOR REJECTED -> SEARCHING SPEAKER [ReID]"
                 self._banner_until = now + 2.8
                 print(
-                    f"[Semantic] Impostor rejected on ID {locked_id} (sim={cur_sim:.2f}, F={self._reid_face_sim:.2f}, B={self._reid_body_sim:.2f}) -> SEARCHING",
+                    f"[Semantic] Impostor rejected on ID {locked_id} (sim={cur_sim:.2f}, B={self._reid_body_sim:.2f}) -> SEARCHING",
                     flush=True,
                 )
                 return "SEARCHING"
         else:
-            # Solo speaker turning away / partial shadow without clear biometric contradiction -> hold steady
             self._impostor_strikes = 0
 
         return "AUDIT" if due_urgent else "LOCKED"
@@ -1538,7 +1263,7 @@ class SemanticWorkerThread(threading.Thread):
             print(
                 f"[Semantic] Ready: MediaPipe Gesture Wakeup ({self.num_threads}T, "
                 f"group_idle={1.0 / self.group_idle_interval:.1f}Hz, hold={self.hold_sec:.1f}s, "
-                f"capture_hold={self.capture_hold_sec:.1f}s, grace={self.grace_sec:.1f}s; Re-ID lazy-loaded on lock)",
+                f"capture_hold={self.capture_hold_sec:.1f}s, grace={self.grace_sec:.1f}s; OSNet x0.25 Re-ID lazy-loaded on lock)",
                 flush=True,
             )
 
@@ -1555,15 +1280,14 @@ class SemanticWorkerThread(threading.Thread):
                 now = time.monotonic()
                 t_sem0 = time.perf_counter()
 
-                # Adaptive multi-rate hand cadence: ~3 Hz alternating in GROUP idle, ~10 Hz when hand active
-                hand_active = (self._hold_action is not None) or (self._last_hand_res[0] is not None)
+                # Adaptive multi-rate hand cadence: ~3 Hz alternating in GROUP idle, ~10 Hz when gesture active
+                hand_active = (self._hold_action is not None) or (self._last_hand_res[1] != "NONE")
                 if hand_active:
                     hand_interval = 0.10
                 elif framing_mode == "group":
                     hand_interval = self.group_idle_interval
                 else:
                     hand_interval = 0.17
-                did_hand_scan = False
                 if (now - self._last_hand_t) >= hand_interval:
                     t_h0 = time.perf_counter()
                     check_two_palms = (framing_mode == "speaker") and (sum(1 for t in active_tracks if not t[3]) >= 2)
@@ -1579,7 +1303,6 @@ class SemanticWorkerThread(threading.Thread):
                     self._hand_ms_ema = h_ms if self._hand_ms_ema <= 0.0 else (0.80 * self._hand_ms_ema + 0.20 * h_ms)
                     self._last_hand_t = now
                     self._last_hand_res = (hand, gesture, hand2)
-                    did_hand_scan = True
                 else:
                     hand, gesture, hand2 = self._last_hand_res
 
@@ -1594,7 +1317,7 @@ class SemanticWorkerThread(threading.Thread):
                     sem_ms = (time.perf_counter() - t_sem0) * 1000.0
 
                     with self._snap_lock:
-                        self._publish_snapshot_locked(now, hand, gesture, reid_state, sem_ms=sem_ms, hand2=hand2)
+                        self._publish_snapshot_locked(now, hand, gesture, reid_state, sem_ms=sem_ms)
         except Exception as exc:
             self.error = exc
             self.ready.set()
