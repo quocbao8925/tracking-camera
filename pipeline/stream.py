@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import numpy as np
@@ -90,6 +91,8 @@ class MjpegStream:
         self.fov_mode = "natural"
         self.fov_toggle_cb = None  # callable(mode:str) -> bool, set by main()
         self.unlock_group_cb = None  # callable() -> None, set by main()
+        self.mode_toggle_cb = None  # callable(params: dict) -> dict, set by main()
+        self.ptz_cb = None  # callable(params: dict) -> dict, set by main()
         self.current_zoom = 1.0
         self._target_zoom_held = 1.0
         self._zoom_cx: float | None = None
@@ -118,7 +121,10 @@ class MjpegStream:
                     pass
 
             def do_GET(self):
-                if self.path in ("/", "/index.html"):
+                parsed = urlsplit(self.path)
+                req_path = parsed.path
+                query_params = parse_qs(parsed.query)
+                if req_path in ("/", "/index.html"):
                     page = b"""<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>YOLO26 Active Speaker Tracking</title>
 <style>body{margin:0;background:#0d1117;color:#e6edf3;font:14px system-ui,sans-serif;text-align:center}
@@ -128,24 +134,156 @@ header{padding:8px 12px;background:#161b22;border-bottom:1px solid #30363d;displ
 .mode.group{background:#238636}
 .mode.lock{background:#0891b2}
 .mode.search{background:#d97706}
-button{background:#238636;color:#fff;border:none;padding:5px 11px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px}
+.mode.manual{background:#b45309}
+button{background:#238636;color:#fff;border:none;padding:5px 11px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;user-select:none;-webkit-user-select:none}
+button:disabled{opacity:0.45;cursor:not-allowed}
 button.off{background:#484f58}
 button.warn{background:#1f6feb}
+button.cyan{background:#0891b2}
+button.amber{background:#d97706}
 button.cap{background:#8957e5}
 button.cap:active{background:#6e40c9}
-img{width:min(100vw,1160px);height:auto;display:block;margin:8px auto;border-radius:6px;border:1px solid #30363d}
+.stage{display:flex;justify-content:center;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:6px 10px}
+img{width:min(100%,1020px);height:auto;display:block;border-radius:6px;border:1px solid #30363d}
+.ptz{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 12px;width:214px;display:flex;flex-direction:column;gap:8px;align-items:center}
+.ptz-title{font-weight:700;font-size:13px;color:#e6edf3}
+.ptz-meta{font-family:monospace;font-size:11px;color:#8b949e;line-height:1.45}
+.ptz-steps{display:flex;gap:5px;width:100%}
+.ptz-steps button{flex:1;padding:4px 0;background:#21262d;border:1px solid #30363d;color:#c9d1d9}
+.ptz-steps button.active{background:#1f6feb;border-color:#58a6ff;color:#fff}
+.dpad{display:grid;grid-template-columns:repeat(3,56px);grid-template-rows:repeat(3,44px);gap:6px;margin:2px 0}
+.dpad button{padding:0;font-size:13px;background:#21262d;border:1px solid #30363d;touch-action:none}
+.dpad button:hover{background:#30363d}
+.dpad button.active,.dpad button:active{background:#1f6feb;border-color:#58a6ff}
+.dpad button.ctr{background:#0891b2;font-size:12px}
+.dpad .sp{visibility:hidden}
+.ptz-foot{font-family:monospace;font-size:11px;color:#8b949e}
 .hint{color:#8b949e;font-size:12px;margin:4px 12px 10px;font-family:monospace}
-.toast{display:inline-block;margin:2px 0 6px;padding:3px 10px;border-radius:5px;font-family:monospace;font-size:12px;color:#58a6ff;background:#161b22;border:1px solid #30363d;min-height:16px}</style>
+.toast{display:inline-block;margin:4px 0 2px;padding:3px 10px;border-radius:5px;font-family:monospace;font-size:12px;color:#58a6ff;background:#161b22;border:1px solid #30363d;min-height:16px}</style>
 <header><b>YOLO26 + MediaPipe + OSNet</b><span id=mb class="mode group">GROUP</span><span id=m class=badge>connecting...</span>
 <button id=zb onclick="fetch('/toggle_zoom').then(r=>r.json()).then(u)">Auto-Zoom</button>
 <button id=bb onclick="fetch('/toggle_boxes').then(r=>r.json()).then(u)">Boxes: ON</button>
 <button id=fb onclick="this.disabled=true;fetch('/toggle_fov').then(r=>r.json()).then(u).finally(()=>setTimeout(()=>this.disabled=false,1500))">FOV</button>
 <button id=gb class=warn onclick="fetch('/unlock_group').then(r=>r.json()).then(u)">Reset Group</button>
 <button id=cb class=cap onclick="doCap()">Capture (0)</button></header>
-<div id=ct class=toast>Press [Capture] or key [C] to save HUD + Raw 720p + JSON to captures/</div>
+<div id=ct class=toast>Press [Capture] or key [C] to save | Manual PTZ: Click or Hold D-Pad / Arrow keys / WASD</div>
+<div class=stage>
 <img src='/stream.mjpg'>
+<div id=ptzPanel class=ptz>
+<div class=ptz-title>Manual Control</div>
+<button id=pm class=off style="width:100%" onclick="ptzModeToggle()">Manual PTZ: OFF (AUTO)</button>
+<button id=tm style="width:100%" onclick="toggleTrackMode()">Mode: GROUP (To SPEAKER)</button>
+<button id=ns class=off style="width:100%" onclick="nextSpeaker()" disabled>Next Speaker [N]</button>
+<div id=pa class=ptz-meta>Servo: -- | Pan: 90.0 deg | Tilt: 90.0 deg</div>
+<div class=ptz-steps>
+<button id=st3 onclick="setPtzStep(3)">3 deg</button>
+<button id=st6 class=active onclick="setPtzStep(6)">6 deg</button>
+<button id=st12 onclick="setPtzStep(12)">12 deg</button>
+</div>
+<div class=dpad>
+<span class=sp></span>
+<button id=bu title="Tilt Up (Up/W)" onpointerdown="ptzPress(0,-1,event)" onpointerup="ptzRelease(event)" onpointercancel="ptzRelease(event)" onlostpointercapture="ptzRelease(event)">&uarr;<br>Up</button>
+<span class=sp></span>
+<button id=bl title="Pan Left (Left/A)" onpointerdown="ptzPress(-1,0,event)" onpointerup="ptzRelease(event)" onpointercancel="ptzRelease(event)" onlostpointercapture="ptzRelease(event)">&larr; L</button>
+<button id=bc class=ctr title="Center / Home (H)" onclick="ptzCmd('/manual_ptz?cmd=center')">CTR</button>
+<button id=br title="Pan Right (Right/D)" onpointerdown="ptzPress(1,0,event)" onpointerup="ptzRelease(event)" onpointercancel="ptzRelease(event)" onlostpointercapture="ptzRelease(event)">R &rarr;</button>
+<span class=sp></span>
+<button id=bd title="Tilt Down (Down/S)" onpointerdown="ptzPress(0,1,event)" onpointerup="ptzRelease(event)" onpointercancel="ptzRelease(event)" onlostpointercapture="ptzRelease(event)">Down<br>&darr;</button>
+<span class=sp></span>
+</div>
+<div class=ptz-foot>[M] PTZ Auto/Manual | [T] Mode<br>[N] Next ID | [H] Center | [WASD]</div>
+</div>
+</div>
 <div class=hint>Gestures (1.0s pause buffer): [OPEN PALM 3.0s] Lock Speaker / Unlock Group / Switch Lock | [2 OPEN PALMS 3.0s] Unlock Group | [PEACE SIGN 2-Fingers 2.0s] Capture Photo -&gt; captures/</div>
 <script>let lastCap='';
+let ptzStep=6, holdTimer=null, jogTimer=null, jogActive=false, pressActive=false, activeDir=null, lastKeyJogAt=0, keyJogActive=false;
+function setPtzStep(s){
+  ptzStep=s;
+  ['st3','st6','st12'].forEach(id=>document.getElementById(id).className=(id===('st'+s)?'active':''));
+}
+function applyPtzRes(d){
+  if(!d)return;
+  if(d.error){document.getElementById('ct').textContent=`PTZ: ${d.error}`;return;}
+  if('pan_deg' in d&&'tilt_deg' in d){
+    document.getElementById('pa').textContent=`Servo: ${d.servo_state||(d.servo_enabled===false?'OFF':'ON')} | Pan: ${Number(d.pan_deg).toFixed(1)} deg | Tilt: ${Number(d.tilt_deg).toFixed(1)} deg`;
+  }
+  const pm=document.getElementById('pm');
+  if('manual_mode' in d){
+    pm.textContent=d.manual_mode?'Manual PTZ: ON (Switch AUTO)':'Manual PTZ: OFF (AUTO)';
+    pm.className=d.manual_mode?'amber':'off';
+  }
+  const ct=document.getElementById('ct');
+  if(d.servo_enabled!==false&&'pan_deg' in d){
+    ct.textContent=`PTZ ${d.manual_mode?'MANUAL':'AUTO'} -> Pan: ${Number(d.pan_deg).toFixed(1)} deg | Tilt: ${Number(d.tilt_deg).toFixed(1)} deg (${d.servo_state||''})`;
+  }
+}
+function ptzCmd(url){
+  return fetch(url,{cache:'no-store'}).then(r=>r.json()).then(applyPtzRes).catch(()=>{});
+}
+function ptzModeToggle(){
+  ptzCmd('/manual_ptz?cmd=mode&toggle=1');
+}
+function toggleTrackMode(){
+  const tm=document.getElementById('tm');
+  tm.disabled=true;
+  fetch('/toggle_mode',{cache:'no-store'}).then(r=>r.json()).then(d=>{
+    const ct=document.getElementById('ct');
+    if(d.ok){
+      const sp=(d.framing_mode==='speaker');
+      ct.textContent=sp?'Manual Mode -> SPEAKER [ReID] (Locking target...)':'Manual Mode -> GROUP-TURBO (75% Cheb + 25% Cent)';
+      setTimeout(()=>fetch('/metrics.json',{cache:'no-store'}).then(r=>r.json()).then(u).catch(()=>{}),120);
+    }else{
+      ct.textContent=`Mode toggle failed: ${d.error||'unknown'}`;
+    }
+  }).catch(()=>{}).finally(()=>setTimeout(()=>{tm.disabled=false;},160));
+}
+function nextSpeaker(){
+  fetch('/toggle_mode?action=next',{cache:'no-store'}).then(r=>r.json()).then(d=>{
+    const ct=document.getElementById('ct');
+    if(d.ok){
+      ct.textContent='Manual Mode -> Switching to next tracked speaker [ReID]...';
+      setTimeout(()=>fetch('/metrics.json',{cache:'no-store'}).then(r=>r.json()).then(u).catch(()=>{}),120);
+    }else{
+      ct.textContent=`Switch speaker: ${d.error||'unavailable'}`;
+    }
+  }).catch(()=>{});
+}
+function sendJog(dx,dy){
+  ptzCmd(`/manual_ptz?cmd=jog&dx=${dx}&dy=${dy}&rate=28&dur=0.45`);
+}
+function ptzPress(dx,dy,e){
+  if(e){
+    if(e.pointerType==='mouse'&&e.button!==0)return;
+    e.preventDefault();
+    try{e.currentTarget.setPointerCapture(e.pointerId);}catch(_){}
+  }
+  clearTimers();
+  pressActive=true;jogActive=false;activeDir=[dx,dy];
+  holdTimer=setTimeout(()=>{
+    if(!pressActive)return;
+    jogActive=true;
+    sendJog(dx,dy);
+    jogTimer=setInterval(()=>sendJog(dx,dy),140);
+  },170);
+}
+function clearTimers(){
+  if(holdTimer){clearTimeout(holdTimer);holdTimer=null;}
+  if(jogTimer){clearInterval(jogTimer);jogTimer=null;}
+}
+function ptzRelease(e){
+  if(e)e.preventDefault();
+  if(!pressActive)return;
+  const wasJog=jogActive, dir=activeDir;
+  pressActive=false;jogActive=false;activeDir=null;
+  clearTimers();
+  if(wasJog){ptzCmd('/manual_ptz?cmd=stop');}
+  else if(dir){ptzCmd(`/manual_ptz?cmd=step&dx=${dir[0]}&dy=${dir[1]}&step=${ptzStep}`);}
+}
+window.addEventListener('blur',()=>{
+  if(pressActive||jogActive||keyJogActive){
+    pressActive=false;jogActive=false;keyJogActive=false;activeDir=null;clearTimers();ptzCmd('/manual_ptz?cmd=stop');
+  }
+});
 function showCap(d){
   const ct=document.getElementById('ct');
   if(d.last_capture&&d.last_capture!==lastCap){
@@ -159,10 +297,47 @@ fetch('/capture').then(r=>r.json()).then(d=>{
   if(d.ok){lastCap=d.stem;ct.textContent=`Captured #${d.count}: ${d.stem} (_hud.jpg, _raw.jpg, .json) -> ${d.dir}`;document.getElementById('cb').textContent=`Capture (${d.count})`;}
   else{ct.textContent=`Capture failed: ${d.error||'unknown'}`;}
 }).catch(()=>{});}
-document.addEventListener('keydown',e=>{if(!e.repeat&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&(e.key==='c'||e.key==='C'||e.code==='Space')){e.preventDefault();doCap();}});
+function keyToDir(k){
+  if(k==='ArrowLeft'||k==='a'||k==='A')return[-1,0];
+  if(k==='ArrowRight'||k==='d'||k==='D')return[1,0];
+  if(k==='ArrowUp'||k==='w'||k==='W')return[0,-1];
+  if(k==='ArrowDown'||k==='s'||k==='S')return[0,1];
+  return null;
+}
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey)return;
+  const tag=(e.target&&e.target.tagName)||'';
+  if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
+  if(!e.repeat&&(e.key==='c'||e.key==='C'||e.code==='Space')){e.preventDefault();doCap();return;}
+  if(!e.repeat&&(e.key==='m'||e.key==='M')){e.preventDefault();ptzModeToggle();return;}
+  if(!e.repeat&&(e.key==='t'||e.key==='T')){e.preventDefault();toggleTrackMode();return;}
+  if(!e.repeat&&(e.key==='n'||e.key==='N')){e.preventDefault();nextSpeaker();return;}
+  if(!e.repeat&&(e.key==='h'||e.key==='H')){e.preventDefault();ptzCmd('/manual_ptz?cmd=center');return;}
+  const dir=keyToDir(e.key);
+  if(dir){
+    e.preventDefault();
+    if(!e.repeat){
+      keyJogActive=false;
+      ptzCmd(`/manual_ptz?cmd=step&dx=${dir[0]}&dy=${dir[1]}&step=${ptzStep}`);
+    }else{
+      const nowMs=performance.now();
+      if(!keyJogActive||(nowMs-lastKeyJogAt)>=140){
+        keyJogActive=true;lastKeyJogAt=nowMs;
+        sendJog(dir[0],dir[1]);
+      }
+    }
+  }
+});
+document.addEventListener('keyup',e=>{
+  if(keyJogActive&&keyToDir(e.key)){keyJogActive=false;ptzCmd('/manual_ptz?cmd=stop');}
+});
 function u(d){
 const mb=document.getElementById('mb');
-if(d.framing_mode==='speaker'){
+const trkBadge=(d.framing_mode==='speaker')?(d.locked_id!=null?`SPEAKER [ID:${d.locked_id} Sim:${(d.reid_sim||0).toFixed(2)}]`:'SPEAKER-SEARCH [ReID]'):'GROUP-TURBO (No-ReID)';
+if(d.manual_mode){
+  mb.textContent=`MANUAL PTZ [${Number(d.pan_deg||90).toFixed(1)}, ${Number(d.tilt_deg||90).toFixed(1)}] | ${trkBadge}`;
+  mb.className='mode manual';
+}else if(d.framing_mode==='speaker'){
   if(d.locked_id!=null){mb.textContent=`SPEAKER-LOCK [ID:${d.locked_id} Sim:${(d.reid_sim||0).toFixed(2)}]`;mb.className='mode lock';}
   else{mb.textContent='SPEAKER-SEARCH [ReID]';mb.className='mode search';}
 }else{mb.textContent='GROUP-TURBO (No-ReID)';mb.className='mode group';}
@@ -172,6 +347,22 @@ document.getElementById('m').textContent=`Pipeline: ${d.pipeline_fps||d.fps||0} 
 const zb=document.getElementById('zb');zb.textContent=`Auto-Zoom: ${d.auto_zoom?'ON':'OFF'} (${(d.zoom||1).toFixed(2)}x)`;zb.className=d.auto_zoom?'':'off';
 const bb=document.getElementById('bb');bb.textContent=`Boxes: ${d.show_boxes?'SHOW':'HIDE'}`;bb.className=d.show_boxes?'':'off';
 const fb=document.getElementById('fb');const w=(d.fov_mode==='wide');fb.textContent=w?'FOV: 120 (Wide)':'FOV: 80 (Natural)';fb.className=w?'off':'';
+const pm=document.getElementById('pm');pm.textContent=d.manual_mode?'Manual PTZ: ON (Switch AUTO)':'Manual PTZ: OFF (AUTO)';pm.className=d.manual_mode?'amber':'off';
+const tm=document.getElementById('tm');
+if(d.framing_mode==='speaker'){
+  tm.textContent=(d.locked_id!=null)?`Mode: SPEAKER [ID:${d.locked_id}] (To GROUP)`:'Mode: SPEAKER [SEARCH] (To GROUP)';
+  tm.className='cyan';
+}else{
+  tm.textContent='Mode: GROUP (To SPEAKER)';
+  tm.className='';
+}
+const ns=document.getElementById('ns');
+const canCycle=(d.framing_mode==='speaker'&&(d.tracked_people||0)>=2);
+ns.disabled=!canCycle;
+ns.className=canCycle?'warn':'off';
+const pa=document.getElementById('pa');
+if(d.servo_enabled===false){pa.textContent='Servo disabled (--enable-servo)';}
+else{pa.textContent=`Servo: ${d.servo_state||'OFF'} | Pan: ${Number(d.pan_deg||90).toFixed(1)} deg | Tilt: ${Number(d.tilt_deg||90).toFixed(1)} deg`;}
 document.getElementById('cb').textContent=`Capture (${d.capture_count||0})`;showCap(d);}
 setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),400);</script>"""
                     self.send_response(200)
@@ -179,7 +370,7 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(page)))
                     self.end_headers()
                     self.wfile.write(page)
-                elif self.path == "/toggle_zoom":
+                elif req_path == "/toggle_zoom":
                     stream.auto_zoom = not stream.auto_zoom
                     with stream.metrics_lock:
                         stream.metrics["auto_zoom"] = stream.auto_zoom
@@ -191,7 +382,7 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/toggle_boxes":
+                elif req_path == "/toggle_boxes":
                     stream.show_boxes = not stream.show_boxes
                     with stream.metrics_lock:
                         stream.metrics["show_boxes"] = stream.show_boxes
@@ -203,8 +394,8 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path.startswith("/toggle_fov") or self.path.startswith("/set_fov"):
-                    if self.path.startswith("/set_fov"):
+                elif req_path.startswith("/toggle_fov") or req_path.startswith("/set_fov"):
+                    if req_path.startswith("/set_fov"):
                         want = "wide" if "wide" in self.path or "120" in self.path else "natural"
                     else:
                         want = "natural" if stream.fov_mode == "wide" else "wide"
@@ -221,10 +412,11 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/unlock_group":
+                elif req_path == "/unlock_group":
                     if stream.unlock_group_cb:
                         stream.unlock_group_cb()
                     with stream.metrics_lock:
+                        stream.metrics["framing_mode"] = "group"
                         stream.metrics["auto_zoom"] = stream.auto_zoom
                         stream.metrics["show_boxes"] = stream.show_boxes
                         payload = json.dumps(stream.metrics).encode("utf-8")
@@ -234,7 +426,53 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/capture":
+                elif req_path == "/toggle_mode" or (
+                    req_path == "/manual_ptz"
+                    and (query_params.get("cmd", [""])[0] or "").strip().lower() == "track_mode"
+                ):
+                    if stream.mode_toggle_cb:
+                        res = stream.mode_toggle_cb(query_params)
+                    else:
+                        res = {"ok": False, "error": "Mode toggle callback unavailable"}
+                    with stream.metrics_lock:
+                        if res.get("ok") and "framing_mode" in res:
+                            stream.metrics["framing_mode"] = res["framing_mode"]
+                        payload = json.dumps(res).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif req_path == "/manual_ptz":
+                    if stream.ptz_cb:
+                        res = stream.ptz_cb(query_params)
+                    else:
+                        res = {
+                            "ok": False,
+                            "servo_enabled": False,
+                            "manual_mode": False,
+                            "error": "Servo disabled (--enable-servo required)",
+                        }
+                    with stream.metrics_lock:
+                        if "manual_mode" in res:
+                            stream.metrics["manual_mode"] = bool(res["manual_mode"])
+                        if "servo_enabled" in res:
+                            stream.metrics["servo_enabled"] = bool(res["servo_enabled"])
+                        if "servo_state" in res:
+                            stream.metrics["servo_state"] = res["servo_state"]
+                        if "pan_deg" in res:
+                            stream.metrics["pan_deg"] = res["pan_deg"]
+                        if "tilt_deg" in res:
+                            stream.metrics["tilt_deg"] = res["tilt_deg"]
+                        payload = json.dumps(res).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif req_path == "/capture":
                     res = stream.save_capture()
                     payload = json.dumps(res).encode("utf-8")
                     self.send_response(200 if res.get("ok") else 503)
@@ -243,7 +481,7 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/metrics.json":
+                elif req_path == "/metrics.json":
                     with stream.metrics_lock:
                         stream.metrics["auto_zoom"] = stream.auto_zoom
                         stream.metrics["show_boxes"] = stream.show_boxes
@@ -257,7 +495,7 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/snapshot.jpg":
+                elif req_path == "/snapshot.jpg":
                     with stream.condition:
                         if stream.jpeg is None:
                             self.send_error(503, "No camera frame yet")
@@ -269,7 +507,7 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
                     self.send_header("Content-Length", str(len(jpeg)))
                     self.end_headers()
                     self.wfile.write(jpeg)
-                elif self.path == "/stream.mjpg":
+                elif req_path == "/stream.mjpg":
                     try:
                         self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
                         self.connection.settimeout(5.0)
@@ -533,6 +771,10 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
             short_mode = "GROUP"
             top_color = (120, 255, 150)
             short_trk = "FCG-Turbo"
+
+        if hud_meta.get("manual_mode"):
+            short_mode = f"MANUAL|{short_mode}"
+            top_color = (80, 175, 255)
 
         pipeline_fps = float(hud_meta.get("pipeline_fps", hud_meta.get("fps", 0.0)))
         ai_fps = float(hud_meta.get("ai_fps", 0.0))

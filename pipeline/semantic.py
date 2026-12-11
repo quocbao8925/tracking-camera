@@ -56,6 +56,16 @@ def _joint_angle_deg(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     return math.degrees(math.acos(max(-1.0, min(1.0, cos_a))))
 
 
+def _vec_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
+    """Return angle [0, 180] in degrees between two vectors."""
+    n1 = float(np.linalg.norm(v1))
+    n2 = float(np.linalg.norm(v2))
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 0.0
+    cos_a = float(np.dot(v1, v2) / (n1 * n2))
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos_a))))
+
+
 def _l2_normalize(vec: np.ndarray) -> np.ndarray | None:
     flat = np.asarray(vec, dtype=np.float32).reshape(-1)
     norm = float(np.linalg.norm(flat))
@@ -427,7 +437,7 @@ class MediaPipeHandRecognizer:
 
 
 def classify_hand_gesture(landmarks_2d: np.ndarray, world_3d: np.ndarray | None = None) -> str:
-    """Classify 21 hand landmarks into 'OPEN_PALM', 'PEACE_SIGN' (2 fingers up), or 'NONE'."""
+    """Classify 21 hand landmarks into 'OPEN_PALM' (5 straight fanned upright fingers), 'PEACE_SIGN', or 'NONE'."""
     lm2d = np.asarray(landmarks_2d, dtype=np.float32)
     if lm2d.ndim != 2 or lm2d.shape[0] != 21 or lm2d.shape[1] < 2:
         return "NONE"
@@ -445,6 +455,11 @@ def classify_hand_gesture(landmarks_2d: np.ndarray, world_3d: np.ndarray | None 
     ext: list[bool] = []
     curled: list[bool] = []
     d_tips: list[float] = []
+    pip_angs: list[float] = []
+    dip_angs: list[float] = []
+    r_tips: list[float] = []
+    r_pips: list[float] = []
+    seg_lens: list[float] = []
     for mcp, pip, dip, tip in ((5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20)):
         pip_ang = _joint_angle_deg(pts[mcp], pts[pip], pts[dip])
         dip_ang = _joint_angle_deg(pts[pip], pts[dip], pts[tip])
@@ -453,16 +468,67 @@ def classify_hand_gesture(landmarks_2d: np.ndarray, world_3d: np.ndarray | None 
         d_tip = float(np.linalg.norm(pts[tip] - wrist))
         r_tip = d_tip / max(1e-6, d_mcp)
         r_pip = d_tip / max(1e-6, d_pip)
+        seg_len = float(np.linalg.norm(pts[tip] - pts[mcp])) / palm_size
         is_ext = pip_ang >= 130.0 and dip_ang >= 122.0 and r_tip >= 1.35 and r_pip >= 1.05
         is_curled = (not is_ext) and (r_tip <= 1.32) and (pip_ang <= 125.0 or dip_ang <= 118.0 or r_pip <= 1.02)
         ext.append(is_ext)
         curled.append(is_curled)
         d_tips.append(d_tip)
+        pip_angs.append(pip_ang)
+        dip_angs.append(dip_ang)
+        r_tips.append(r_tip)
+        r_pips.append(r_pip)
+        seg_lens.append(seg_len)
 
     if all(ext):
-        # Reject dangling hands pointing downward toward the floor; keep upright, diagonal, and horizontal open palms
+        # 1. Minimum scale
+        if palm_sz_2d < 26.0:
+            return "NONE"
+        # 2. Upright raised orientation (rejects horizontal typing/mouse hands & downward hands)
+        mean_tip_x = float(np.mean(lm2d[[8, 12, 16, 20], 0]))
         mean_tip_y = float(np.mean(lm2d[[8, 12, 16, 20], 1]))
-        if mean_tip_y > float(lm2d[0, 1]) + 0.35 * max(12.0, palm_sz_2d):
+        dx_2d = abs(mean_tip_x - float(lm2d[0, 0]))
+        dy_up_2d = float(lm2d[0, 1]) - mean_tip_y
+        if dy_up_2d < 0.65 * palm_sz_2d or dy_up_2d < 0.70 * dx_2d:
+            return "NONE"
+        if float(lm2d[4, 1]) > float(lm2d[0, 1]) + 0.10 * palm_sz_2d:
+            return "NONE"
+        # 3. Strict straightness & sufficient finger length for all 4 main fingers
+        for i in range(4):
+            if pip_angs[i] < 145.0 or dip_angs[i] < 135.0 or r_tips[i] < 1.50 or r_pips[i] < 1.12:
+                return "NONE"
+        if seg_lens[0] < 0.58 or seg_lens[1] < 0.58 or seg_lens[2] < 0.58 or seg_lens[3] < 0.44:
+            return "NONE"
+        # 4. Strict 5th finger (thumb) straight & extended outward
+        thumb_mcp_ang = _joint_angle_deg(pts[1], pts[2], pts[3])
+        thumb_ip_ang = _joint_angle_deg(pts[2], pts[3], pts[4])
+        thumb_len = float(np.linalg.norm(pts[4] - pts[2])) / palm_size
+        if thumb_mcp_ang < 138.0 or thumb_ip_ang < 138.0 or thumb_len < 0.46:
+            return "NONE"
+        if (
+            float(np.linalg.norm(pts[4] - pts[5])) / palm_size < 0.50
+            or float(np.linalg.norm(pts[4] - pts[9])) / palm_size < 0.80
+            or float(np.linalg.norm(pts[4] - pts[17])) / palm_size < 1.05
+            or float(np.linalg.norm(pts[4] - pts[8])) / palm_size < 0.65
+        ):
+            return "NONE"
+        # 5. Fanned out in 5 directions (angular + fingertip spread)
+        v_thumb = pts[4] - pts[2]
+        v_idx = pts[8] - pts[5]
+        v_pinky = pts[20] - pts[17]
+        if (
+            _vec_angle_deg(v_thumb, v_pinky) < 48.0
+            or _vec_angle_deg(v_thumb, v_idx) < 18.0
+            or _vec_angle_deg(v_idx, v_pinky) < 16.0
+        ):
+            return "NONE"
+        if (
+            float(np.linalg.norm(pts[8] - pts[12])) / palm_size < 0.24
+            or float(np.linalg.norm(pts[12] - pts[16])) / palm_size < 0.22
+            or float(np.linalg.norm(pts[16] - pts[20])) / palm_size < 0.22
+            or float(np.linalg.norm(pts[8] - pts[20])) / palm_size < 0.85
+            or float(np.linalg.norm(pts[4] - pts[20])) / palm_size < 1.45
+        ):
             return "NONE"
         return "OPEN_PALM"
 
@@ -680,6 +746,7 @@ class SemanticWorkerThread(threading.Thread):
         self._snapshot = SemanticSnapshot(enabled=True, hold_target=self.hold_sec, grace_sec=self.grace_sec)
         self._unlock_requested = threading.Event()
         self._reset_hand_cache_req = threading.Event()
+        self._manual_lock_req: tuple[str, int | None] | None = None
         self.ready = threading.Event()
         self.error: Exception | None = None
 
@@ -726,6 +793,11 @@ class SemanticWorkerThread(threading.Thread):
     def reid_loaded(self) -> bool:
         return self._reid_engine is not None
 
+    @property
+    def has_manual_request(self) -> bool:
+        with self._state_lock:
+            return self._manual_lock_req is not None
+
     def _ensure_reid_engine(self) -> OSNetReIDEngine:
         if self._reid_engine is None:
             t0 = time.perf_counter()
@@ -756,6 +828,7 @@ class SemanticWorkerThread(threading.Thread):
     def request_unlock_group(self) -> None:
         """Manually clear enrolled speaker lock and switch back to GROUP mode (e.g., from Web UI)."""
         with self._state_lock:
+            self._manual_lock_req = None
             self.gallery.clear()
             self._reset_hold()
             self._reid_sim = 0.0
@@ -774,6 +847,17 @@ class SemanticWorkerThread(threading.Thread):
             self._banner_until = now + 2.8
             with self._snap_lock:
                 self._publish_snapshot_locked(now, None, "NONE", "IDLE")
+
+    def request_speaker_lock(self, target_tid: int | None = None, action: str = "center") -> None:
+        """Manually request switching to SPEAKER mode and enrolling/locking via OSNet Re-ID (e.g., from Web UI)."""
+        act = str(action or "center").strip().lower()
+        if target_tid is not None:
+            act = "tid"
+        elif act not in ("center", "next"):
+            act = "center"
+        with self._state_lock:
+            self._reset_hold()
+            self._manual_lock_req = (act, int(target_tid) if target_tid is not None else None)
 
     def reset_hand_cache(self) -> None:
         """Schedule a non-blocking reset of MediaPipe temporal palm ROI cache (e.g. on live FOV switch)."""
@@ -940,7 +1024,7 @@ class SemanticWorkerThread(threading.Thread):
             return None
 
         gap = max(0.0, now - self._hold_last_seen)
-        if self._hold_paused or gap > 0.35:
+        if self._hold_paused or gap > 0.45:
             # Resume from pause/drop: preserve _hold_accum without adding lost time
             self._hold_anchor_xy = palm_xy
         else:
@@ -955,7 +1039,7 @@ class SemanticWorkerThread(threading.Thread):
                 self._hold_accum = 0.0
                 self._hold_anchor_xy = palm_xy
             else:
-                self._hold_accum += min(0.35, gap)
+                self._hold_accum += min(0.45, gap)
                 if self._hold_anchor_xy is not None:
                     self._hold_anchor_xy = (
                         0.85 * self._hold_anchor_xy[0] + 0.15 * palm_xy[0],
@@ -991,39 +1075,13 @@ class SemanticWorkerThread(threading.Thread):
             return "CAPTURE_PHOTO"
 
         if action == "ENROLL_LOCK":
-            box = next((bx for tid, bx, _, _ in active_tracks if tid == target_tid), None)
-            if target_tid is None or box is None:
-                self._reset_hold()
-                return None
-            reid_engine = self._ensure_reid_engine()
-            t0 = time.perf_counter()
-            body_vec = reid_engine.extract_body(frame_bgr, box)
-            reid_ms = (time.perf_counter() - t0) * 1000.0
-            self._reid_ms_ema = reid_ms if self._reid_ms_ema <= 0.0 else (0.75 * self._reid_ms_ema + 0.25 * reid_ms)
-            if not self.gallery.enroll(body_vec, now):
-                self._reset_hold()
-                return None
-
-            self._reid_sim = 1.0
-            self._reid_body_sim = 1.0
-            self._command_seq += 1
-            self._command_type = "ENROLL_LOCK"
-            self._command_tid = int(target_tid)
-            self._enrolled_canonical_tid = int(target_tid)
-            self._locked_missing_since = None
-            self._reid_confirm_tid = None
-            self._reid_confirm_hits = 0
-            self._impostor_strikes = 0
-            self._occ_state = "NONE"
-            self._last_audit_t = now
-            self._banner_text = f"SPEAKER LOCKED [ID:{target_tid}] | OSNet"
-            self._banner_until = now + 2.8
-            self._cooldown_until = now + self.cooldown_sec
-            self._reset_hold()
-            print(
-                f"[Semantic] {gesture} {self.hold_sec:.1f}s -> Enrolled & Locked ID {target_tid} (OSNet, {reid_ms:.1f}ms)",
-                flush=True,
+            ok = self._enroll_and_lock_track(
+                now, frame_bgr, active_tracks, target_tid, source_label=f"{gesture} {self.hold_sec:.1f}s"
             )
+            self._reset_hold()
+            if not ok:
+                return None
+            self._cooldown_until = now + self.cooldown_sec
             return "ENROLL_LOCK"
 
         # UNLOCK_GROUP -> Clear lock & smoothly return to GROUP framing mode
@@ -1046,6 +1104,140 @@ class SemanticWorkerThread(threading.Thread):
         print(f"[Semantic] {gesture} {self.hold_sec:.1f}s -> Unlocked to GROUP framing mode", flush=True)
         return "UNLOCK_GROUP"
 
+    def _enroll_and_lock_track(
+        self,
+        now: float,
+        frame_bgr: np.ndarray,
+        active_tracks: list[tuple[int, list[float], float, bool]],
+        target_tid: int | None,
+        source_label: str,
+    ) -> bool:
+        """Extract OSNet x0.25 body feature for `target_tid`, enroll anchor gallery, and emit ENROLL_LOCK."""
+        box = next((bx for tid, bx, _, _ in active_tracks if tid == target_tid), None)
+        if target_tid is None or box is None:
+            return False
+        reid_engine = self._ensure_reid_engine()
+        t0 = time.perf_counter()
+        body_vec = reid_engine.extract_body(frame_bgr, box)
+        reid_ms = (time.perf_counter() - t0) * 1000.0
+        self._reid_ms_ema = reid_ms if self._reid_ms_ema <= 0.0 else (0.75 * self._reid_ms_ema + 0.25 * reid_ms)
+        if not self.gallery.enroll(body_vec, now):
+            return False
+
+        self._reid_sim = 1.0
+        self._reid_body_sim = 1.0
+        self._command_seq += 1
+        self._command_type = "ENROLL_LOCK"
+        self._command_tid = int(target_tid)
+        self._enrolled_canonical_tid = int(target_tid)
+        self._locked_missing_since = None
+        self._reid_confirm_tid = None
+        self._reid_confirm_hits = 0
+        self._impostor_strikes = 0
+        self._occ_state = "NONE"
+        self._last_audit_t = now
+        self._banner_text = f"SPEAKER LOCKED [ID:{target_tid}] | OSNet"
+        self._banner_until = now + 2.8
+        print(
+            f"[Semantic] {source_label} -> Enrolled & Locked ID {target_tid} (OSNet, {reid_ms:.1f}ms)",
+            flush=True,
+        )
+        return True
+
+    @staticmethod
+    def _select_manual_target_tid(
+        frame_bgr: np.ndarray,
+        active_tracks: list[tuple[int, list[float], float, bool]],
+        action: str,
+        req_tid: int | None,
+        current_locked_id: int | None,
+    ) -> int | None:
+        """Select a target track ID for manual SPEAKER switch (`tid`, `next`, or `center`)."""
+        candidates = [t for t in active_tracks if not t[3]] or list(active_tracks)
+        if not candidates:
+            return None
+        if action == "tid" and req_tid is not None:
+            if any(int(t[0]) == int(req_tid) for t in active_tracks):
+                return int(req_tid)
+            return None
+        if action == "next":
+            ids = sorted({int(t[0]) for t in candidates})
+            if len(ids) <= 1:
+                return None
+            if current_locked_id is None or int(current_locked_id) not in ids:
+                return ids[0]
+            for tid in ids:
+                if tid > int(current_locked_id):
+                    return tid
+            return ids[0]
+        fh, fw = frame_bgr.shape[:2]
+        cx_ref, cy_ref = 0.5 * fw, 0.5 * fh
+
+        def _cost(trk: tuple[int, list[float], float, bool]) -> float:
+            bx, score = trk[1], float(trk[2])
+            cx, cy = 0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3])
+            area = max(1.0, (bx[2] - bx[0]) * (bx[3] - bx[1]))
+            area_bonus = 25.0 * min(1.0, math.sqrt(area) / 120.0)
+            return math.hypot(cx - cx_ref, cy - cy_ref) - area_bonus - 30.0 * score
+
+        return int(min(candidates, key=_cost)[0])
+
+    def _process_manual_lock_request(
+        self,
+        now: float,
+        frame_bgr: np.ndarray,
+        active_tracks: list[tuple[int, list[float], float, bool]],
+        framing_mode: str,
+        locked_id: int | None,
+    ) -> str | None:
+        """Execute queued Web UI request to enter SPEAKER mode or cycle speaker ID."""
+        if self._manual_lock_req is None:
+            return None
+        act, req_tid = self._manual_lock_req
+        target_tid = self._select_manual_target_tid(frame_bgr, active_tracks, act, req_tid, locked_id)
+        if act == "next":
+            self._manual_lock_req = None
+            if target_tid is None:
+                self._banner_text = "SPEAKER CYCLE: Need >= 2 tracked people"
+                self._banner_until = now + 1.8
+                return None
+            if self._enroll_and_lock_track(
+                now, frame_bgr, active_tracks, target_tid, f"Manual Cycle -> ID {target_tid}"
+            ):
+                self._cooldown_until = now + 1.0
+                return "ENROLL_LOCK"
+            return None
+
+        if target_tid is not None and self._enroll_and_lock_track(
+            now, frame_bgr, active_tracks, target_tid, "Manual UI Mode Toggle"
+        ):
+            self._manual_lock_req = None
+            self._cooldown_until = now + 1.0
+            return "ENROLL_LOCK"
+
+        if act == "tid":
+            self._manual_lock_req = None
+            return None
+
+        if framing_mode != "speaker" and self._command_type != "SPEAKER_STANDBY":
+            self.gallery.clear()
+            self._reid_sim = 0.0
+            self._reid_body_sim = 0.0
+            self._reid_confirm_tid = None
+            self._reid_confirm_hits = 0
+            self._impostor_strikes = 0
+            self._occ_state = "NONE"
+            self._command_seq += 1
+            self._command_type = "SPEAKER_STANDBY"
+            self._command_tid = None
+            self._enrolled_canonical_tid = None
+            self._locked_missing_since = None
+            self._banner_text = "MODE: SPEAKER STANDBY (Waiting for person...)"
+            self._banner_until = now + 2.8
+            print("[Semantic] Manual UI Toggle -> SPEAKER STANDBY (awaiting target)", flush=True)
+            return "SPEAKER_STANDBY"
+        return None
+
     @staticmethod
     def _is_strong_contradiction(body_sim: float | None) -> bool:
         """True only when OSNet body similarity clearly belongs to a different person."""
@@ -1059,6 +1251,7 @@ class SemanticWorkerThread(threading.Thread):
         framing_mode: str,
         locked_id: int | None,
         reid_urgent: bool,
+        defer_periodic: bool = False,
     ) -> str:
         """Execute OSNet Re-ID: Missing Re-Acquire, Continuous Anti-Hijack Audit, Crossover Audit, & Refresh."""
         if not self.gallery.enrolled or framing_mode != "speaker":
@@ -1141,7 +1334,7 @@ class SemanticWorkerThread(threading.Thread):
         # Unified Anti-Hijack Audit (1.0 Hz when 2+ people, 2.0 Hz solo, or immediate on Crossover/Merge-Split)
         periodic_interval = 1.0 if others else 2.0
         due_urgent = reid_urgent and (now - self._last_audit_t) >= 0.55
-        due_periodic = (now - self._last_audit_t) >= periodic_interval
+        due_periodic = (not defer_periodic) and ((now - self._last_audit_t) >= periodic_interval)
 
         if not (due_urgent or due_periodic):
             if max_other_iou >= 0.15:
@@ -1291,7 +1484,7 @@ class SemanticWorkerThread(threading.Thread):
                 if (now - self._last_hand_t) >= hand_interval:
                     t_h0 = time.perf_counter()
                     check_two_palms = (framing_mode == "speaker") and (sum(1 for t in active_tracks if not t[3]) >= 2)
-                    light_idle = (framing_mode == "group") and (not hand_active)
+                    light_idle = not hand_active
                     hand, gesture, hand2 = self._hand_rec.detect_hands(
                         frame_bgr,
                         active_tracks=active_tracks,
@@ -1307,13 +1500,32 @@ class SemanticWorkerThread(threading.Thread):
                     hand, gesture, hand2 = self._last_hand_res
 
                 with self._state_lock:
-                    triggered = self._update_hold_fsm(
+                    manual_trig = self._process_manual_lock_request(
+                        now, frame_bgr, active_tracks, framing_mode, locked_id
+                    )
+                    triggered = manual_trig or self._update_hold_fsm(
                         now, frame_bgr, active_tracks, framing_mode, locked_id, hand, gesture
                     )
-                    eff_mode = "speaker" if triggered == "ENROLL_LOCK" else ("group" if triggered == "UNLOCK_GROUP" else framing_mode)
-                    eff_locked = self._command_tid if triggered == "ENROLL_LOCK" else (None if triggered == "UNLOCK_GROUP" else locked_id)
+                    eff_mode = (
+                        "speaker"
+                        if triggered in ("ENROLL_LOCK", "SPEAKER_STANDBY")
+                        else ("group" if triggered == "UNLOCK_GROUP" else framing_mode)
+                    )
+                    eff_locked = (
+                        self._command_tid
+                        if triggered == "ENROLL_LOCK"
+                        else (None if triggered in ("UNLOCK_GROUP", "SPEAKER_STANDBY") else locked_id)
+                    )
 
-                    reid_state = self._run_reid_triggers(now, frame_bgr, active_tracks, eff_mode, eff_locked, reid_urgent)
+                    reid_state = self._run_reid_triggers(
+                        now,
+                        frame_bgr,
+                        active_tracks,
+                        eff_mode,
+                        eff_locked,
+                        reid_urgent,
+                        defer_periodic=(self._hold_action is not None),
+                    )
                     sem_ms = (time.perf_counter() - t_sem0) * 1000.0
 
                     with self._snap_lock:
