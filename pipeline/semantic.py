@@ -112,7 +112,8 @@ class MediaPipeHandRecognizer:
         self._cached_palm: np.ndarray | None = None
         self._bypass_ticks = 0
         self.max_bypass_ticks = 12
-        self._roi_clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+        self._roi_clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        self.clahe_luma_thresh = 85.0
         self._roi_rr_idx = 0
         self._idle_scan_toggle = 0
 
@@ -124,6 +125,24 @@ class MediaPipeHandRecognizer:
         self.idle_heartbeat_sec = 1.4
         self.skipped_idle_scans = 0
         self.executed_palm_scans = 0
+        self.clahe_applied_count = 0
+
+    def _maybe_clahe_small(self, img_bgr: np.ndarray) -> np.ndarray:
+        """Apply mild Y-channel CLAHE on small Palm/HandPose crops (~0.10-0.18 ms) only when dim or backlit."""
+        sample_g = img_bgr[::4, ::4, 1]
+        nz = sample_g[sample_g > 4]
+        if nz.size < 16:
+            return img_bgr
+        mean_luma = float(np.mean(nz))
+        if mean_luma >= self.clahe_luma_thresh:
+            bright_ratio = float(np.mean(nz > 235))
+            dark_ratio = float(np.mean(nz < 55))
+            if not (bright_ratio > 0.14 and dark_ratio > 0.25):
+                return img_bgr
+        yc = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb)
+        yc[:, :, 0] = self._roi_clahe.apply(yc[:, :, 0])
+        self.clahe_applied_count += 1
+        return cv2.cvtColor(yc, cv2.COLOR_YCrCb2BGR)
 
     def detect_palms(self, image_bgr: np.ndarray, score_thresh: float = 0.42, nms_thresh: float = 0.30) -> np.ndarray:
         """Detect palms via 192x192 letterboxed SSD ONNX; returns (M, 19) [x1,y1,x2,y2, 7x(x,y), score]."""
@@ -146,6 +165,7 @@ class MediaPipeHandRecognizer:
         rh = max(1, min(size, int(round(sh * ratio))))
         rw = max(1, min(size, int(round(sw * ratio))))
         resized = cv2.resize(src_img, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        resized = self._maybe_clahe_small(resized)
 
         pad_h = size - rh
         pad_w = size - rw
@@ -219,6 +239,7 @@ class MediaPipeHandRecognizer:
             image_bgr, mat, (self.HAND_INPUT_SIZE, self.HAND_INPUT_SIZE),
             flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0),
         )
+        crop_bgr = self._maybe_clahe_small(crop_bgr)
         rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
         blob = np.ascontiguousarray((rgb.astype(np.float32) * (1.0 / 255.0))[np.newaxis, :, :, :])
         lm_raw, conf_arr, hand_arr, world_raw = self.hand_sess.run(
@@ -352,8 +373,13 @@ class MediaPipeHandRecognizer:
             and prev_patch.shape == cur_patch.shape
             and (now - self._last_palm_scan_t) < self.idle_heartbeat_sec
         ):
-            motion = float(np.mean(np.abs(cur_patch.astype(np.int16) - prev_patch.astype(np.int16))))
-            if motion < self.motion_thresh:
+            # 4x4 spatial cell averaging cancels dark ISO pixel noise (~12x) while staying sensitive to a localized hand lift
+            gh, gw = cur_patch.shape
+            cur_grid = cur_patch.astype(np.float32).reshape(4, gh // 4, 4, gw // 4).mean(axis=(1, 3))
+            prev_grid = prev_patch.astype(np.float32).reshape(4, gh // 4, 4, gw // 4).mean(axis=(1, 3))
+            motion = float(np.max(np.abs(cur_grid - prev_grid)))
+            luma_scale = max(0.45, min(1.0, float(np.mean(cur_patch)) / 90.0))
+            if motion < (self.motion_thresh * luma_scale):
                 self.skipped_idle_scans += 1
                 return False
 
@@ -420,7 +446,7 @@ class MediaPipeHandRecognizer:
         """Run one person-guided upper-body ROI palm search per tick for medium/far/dim targets."""
         h, w = image_bgr.shape[:2]
         live = [t for t in active_tracks if not t[3]]
-        dim_scene = float(image_bgr[::16, ::16, 1].mean()) < 72.0
+        dim_scene = float(image_bgr[::16, ::16, 1].mean()) < self.clahe_luma_thresh
         cands = [t for t in live if dim_scene or (t[1][2] - t[1][0]) < 0.78 * w or (t[1][3] - t[1][1]) < 0.88 * h]
         if not cands:
             return [], []
@@ -446,14 +472,8 @@ class MediaPipeHandRecognizer:
             return [], []
 
         roi_bgr = image_bgr[ry1:ry2, rx1:rx2]
-        if float(roi_bgr[::8, ::8, 1].mean()) < 72.0:
-            yc = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb)
-            yc[:, :, 0] = self._roi_clahe.apply(yc[:, :, 0])
-            roi_in = cv2.cvtColor(yc, cv2.COLOR_YCrCb2BGR)
-        else:
-            roi_in = roi_bgr
-
-        roi_palms = self.detect_palms(roi_in, score_thresh=0.35, nms_thresh=0.30)
+        # detect_palms() applies single-pass Auto-CLAHE on the resized 192x192 crop (avoids double-CLAHE noise)
+        roi_palms = self.detect_palms(roi_bgr, score_thresh=0.35, nms_thresh=0.30)
         if len(roi_palms) == 0:
             return [], []
 
