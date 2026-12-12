@@ -62,7 +62,7 @@ class ServoThread(threading.Thread):
         self.error: Exception | None = None
 
         self._cmd_lock = threading.Lock()
-        self._opt_error: tuple[float, float, float, float, float, bool] | None = None
+        self._opt_error: tuple[float, float, float, float, float, bool, float, float] | None = None
         self._last_target_mono = time.monotonic()
 
         self.state_label = "IDLE"
@@ -232,10 +232,27 @@ class ServoThread(threading.Thread):
         return res
 
     def publish_optical_error(
-        self, err_x: float, derr_x: float, err_y: float, derr_y: float, t_meas: float, force_wake: bool = False
+        self,
+        err_x: float,
+        derr_x: float,
+        err_y: float,
+        derr_y: float,
+        t_meas: float,
+        force_wake: bool = False,
+        ff_x: float = 0.0,
+        ff_y: float = 0.0,
     ) -> None:
         with self._cmd_lock:
-            self._opt_error = (float(err_x), float(derr_x), float(err_y), float(derr_y), float(t_meas), bool(force_wake))
+            self._opt_error = (
+                float(err_x),
+                float(derr_x),
+                float(err_y),
+                float(derr_y),
+                float(t_meas),
+                bool(force_wake),
+                float(ff_x),
+                float(ff_y),
+            )
             self._last_target_mono = time.monotonic()
 
     def hold_position(self) -> None:
@@ -319,6 +336,7 @@ class ServoThread(threading.Thread):
                 kp=self.args.kp,
                 ki=self.args.ki,
                 kd=self.args.kd,
+                kff=0.25,
                 deadband_enter_deg=self.args.deadband_enter,
                 deadband_exit_deg=self.args.servo_deadband,
                 max_rate_deg_s=self.args.servo_max_rate,
@@ -333,6 +351,7 @@ class ServoThread(threading.Thread):
                 kp=self.args.kp * 0.85,
                 ki=self.args.ki * 0.80,
                 kd=self.args.kd,
+                kff=0.15,
                 deadband_enter_deg=self.args.deadband_enter,
                 deadband_exit_deg=max(1.8, self.args.servo_deadband * 0.88),
                 max_rate_deg_s=self.args.servo_max_rate * 0.78,
@@ -401,10 +420,10 @@ class ServoThread(threading.Thread):
                     mode_home = False
                     cur_ex, cur_ey = m_pan - new_pan, m_tilt - new_tilt
                 elif cmd is not None:
-                    ex, dex, ey, dey, t_meas, fwake = cmd
+                    ex, dex, ey, dey, t_meas, fwake, ffx, ffy = cmd
                     age = max(0.0, now - t_meas)
-                    new_pan, moved_pan = pan_pid.step_ibvs(ex, dex, age, dt, force_wake=fwake)
-                    new_tilt, moved_tilt = tilt_pid.step_ibvs(ey, dey, age, dt, force_wake=False)
+                    new_pan, moved_pan = pan_pid.step_ibvs(ex, dex, age, dt, force_wake=fwake, ff_vel_deg_s=ffx)
+                    new_tilt, moved_tilt = tilt_pid.step_ibvs(ey, dey, age, dt, force_wake=False, ff_vel_deg_s=ffy)
                     mode_home = False
                     cur_ex, cur_ey = ex, ey
                 elif since_seen > self.args.return_home_after:

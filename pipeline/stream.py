@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import json
 import math
 import socket
@@ -16,6 +18,108 @@ import cv2
 import numpy as np
 
 from .system import LatestSlot, pin_current_thread
+
+
+class _TurboJpegEncoder:
+    """Zero-allocation ARM NEON SIMD JPEG encoder backed directly by system libturbojpeg.so.0."""
+
+    _TJPF_BGR = 1
+    _TJSAMP_420 = 2
+    _TJFLAG_NOREALLOC = 1024
+    _TJFLAG_FASTDCT = 2048
+
+    def __init__(self, width: int, height: int, quality: int = 75) -> None:
+        lib_candidates = (
+            "/usr/lib/aarch64-linux-gnu/libturbojpeg.so.0",
+            "/usr/lib/libturbojpeg.so.0",
+            ctypes.util.find_library("turbojpeg"),
+        )
+        lib = None
+        for path in lib_candidates:
+            if not path:
+                continue
+            try:
+                lib = ctypes.CDLL(path)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            raise OSError("libturbojpeg shared library not found")
+
+        lib.tjInitCompress.restype = ctypes.c_void_p
+        lib.tjDestroy.argtypes = [ctypes.c_void_p]
+        lib.tjDestroy.restype = ctypes.c_int
+        lib.tjBufSize.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.tjBufSize.restype = ctypes.c_ulong
+        lib.tjCompress2.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.tjCompress2.restype = ctypes.c_int
+
+        handle = lib.tjInitCompress()
+        if not handle:
+            raise RuntimeError("tjInitCompress() returned NULL")
+
+        self._lib = lib
+        self._handle = handle
+        self.quality = max(1, min(100, int(quality)))
+        self._buf_cap = 0
+        self._buf = None
+        self._buf_ptr = ctypes.c_void_p(0)
+        self._ensure_buffer(max(64, int(width)), max(64, int(height)))
+
+    def _ensure_buffer(self, w: int, h: int) -> None:
+        needed = int(self._lib.tjBufSize(int(w), int(h), self._TJSAMP_420))
+        if needed <= self._buf_cap and self._buf is not None:
+            return
+        self._buf = (ctypes.c_ubyte * needed)()
+        self._buf_cap = needed
+        self._buf_ptr = ctypes.c_void_p(ctypes.addressof(self._buf))
+
+    def encode(self, bgr: np.ndarray) -> bytes | None:
+        if self._handle is None or bgr.ndim != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
+            return None
+        arr = bgr if bgr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr)
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        self._ensure_buffer(w, h)
+        out_ptr = ctypes.c_void_p(self._buf_ptr.value)
+        out_sz = ctypes.c_ulong(self._buf_cap)
+        ret = self._lib.tjCompress2(
+            self._handle,
+            arr.ctypes.data,
+            w,
+            int(arr.strides[0]),
+            h,
+            self._TJPF_BGR,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_sz),
+            self._TJSAMP_420,
+            self.quality,
+            self._TJFLAG_FASTDCT | self._TJFLAG_NOREALLOC,
+        )
+        if ret != 0 or out_sz.value == 0:
+            return None
+        return bytes(memoryview(self._buf)[: int(out_sz.value)])
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                self._lib.tjDestroy(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+            self._buf = None
+            self._buf_cap = 0
 
 
 def write_capture_files(
@@ -78,6 +182,7 @@ class MjpegStream:
     ):
         self.condition = threading.Condition()
         self.jpeg: bytes | None = None
+        self.jpeg_backend = "opencv"
         self.sequence = 0
         self.out_w = int(out_w)
         self.out_h = int(out_h)
@@ -633,45 +738,60 @@ setInterval(()=>fetch('/metrics.json').then(r=>r.json()).then(u).catch(()=>{}),4
     def _run_encoder(self) -> None:
         pin_current_thread({0}, "stream-encoder", self.pin_cores)
         encode_params = [cv2.IMWRITE_JPEG_QUALITY, self.quality]
+        tj_enc: _TurboJpegEncoder | None = None
+        try:
+            tj_enc = _TurboJpegEncoder(self.out_w, self.out_h, self.quality)
+            self.jpeg_backend = "libjpeg-turbo NEON"
+            print(f"[Stream] JPEG encoder: libjpeg-turbo NEON (zero-alloc, q={self.quality})", flush=True)
+        except Exception:
+            tj_enc = None
+            self.jpeg_backend = "opencv"
         seq = 0
-        while not self.render_slot.stop.is_set():
-            seq, packet = self.render_slot.get(seq, timeout=0.5)
-            if packet is None:
-                continue
-            now = time.monotonic()
-            interval = self.min_publish_interval if self.active_clients > 0 else max(0.5, self.min_publish_interval)
-            if self.active_clients > 0:
-                if self._next_publish_t <= 0.0 or (now - self._next_publish_t) > interval:
-                    self._next_publish_t = now + interval
-                else:
-                    self._next_publish_t += interval
-            self.last_publish = now
+        try:
+            while not self.render_slot.stop.is_set():
+                seq, packet = self.render_slot.get(seq, timeout=0.5)
+                if packet is None:
+                    continue
+                now = time.monotonic()
+                interval = self.min_publish_interval if self.active_clients > 0 else max(0.5, self.min_publish_interval)
+                if self.active_clients > 0:
+                    if self._next_publish_t <= 0.0 or (now - self._next_publish_t) > interval:
+                        self._next_publish_t = now + interval
+                    else:
+                        self._next_publish_t += interval
+                self.last_publish = now
 
-            frame, detections, tracks, head_targets, hub_anchor, comfort_px, hud_prefix = packet[:7]
-            hud_meta = packet[7] if len(packet) > 7 else None
-            sh, sw = frame.shape[:2]
-            f_mode = hud_meta.get("framing_mode", "group") if hud_meta else "group"
-            l_id = hud_meta.get("locked_id") if hud_meta else None
-            x0, y0, cw, ch = self._compute_crop_window(sw, sh, tracks, hub_anchor, framing_mode=f_mode, locked_id=l_id)
-            if hud_meta is not None:
-                hud_meta = dict(hud_meta)
-                hud_meta["zoom"] = self.current_zoom
-            hud_full = f"{hud_prefix} Zoom:{self.current_zoom:.2f}x"
-            vis = self.draw_hud(
-                frame, detections, tracks, head_targets, hub_anchor, comfort_px, hud_full,
-                crop_xywh=(x0, y0, cw, ch), out_wh=(self.out_w, self.out_h),
-                show_boxes=self.show_boxes, hud_meta=hud_meta,
-            )
-            ok, encoded = cv2.imencode(".jpg", vis, encode_params)
-            if ok:
-                data = encoded.tobytes()
-                with self._capture_lock:
-                    self._last_raw_bgr = frame
-                    self._last_hud_meta = hud_meta
-                with self.condition:
-                    self.jpeg = data
-                    self.sequence += 1
-                    self.condition.notify_all()
+                frame, detections, tracks, head_targets, hub_anchor, comfort_px, hud_prefix = packet[:7]
+                hud_meta = packet[7] if len(packet) > 7 else None
+                sh, sw = frame.shape[:2]
+                f_mode = hud_meta.get("framing_mode", "group") if hud_meta else "group"
+                l_id = hud_meta.get("locked_id") if hud_meta else None
+                x0, y0, cw, ch = self._compute_crop_window(sw, sh, tracks, hub_anchor, framing_mode=f_mode, locked_id=l_id)
+                if hud_meta is not None:
+                    hud_meta = dict(hud_meta)
+                    hud_meta["zoom"] = self.current_zoom
+                hud_full = f"{hud_prefix} Zoom:{self.current_zoom:.2f}x"
+                vis = self.draw_hud(
+                    frame, detections, tracks, head_targets, hub_anchor, comfort_px, hud_full,
+                    crop_xywh=(x0, y0, cw, ch), out_wh=(self.out_w, self.out_h),
+                    show_boxes=self.show_boxes, hud_meta=hud_meta,
+                )
+                data = tj_enc.encode(vis) if tj_enc is not None else None
+                if data is None:
+                    ok, encoded = cv2.imencode(".jpg", vis, encode_params)
+                    if ok:
+                        data = encoded.tobytes()
+                if data is not None:
+                    with self._capture_lock:
+                        self._last_raw_bgr = frame
+                        self._last_hud_meta = hud_meta
+                    with self.condition:
+                        self.jpeg = data
+                        self.sequence += 1
+                        self.condition.notify_all()
+        finally:
+            if tj_enc is not None:
+                tj_enc.close()
 
     def _prepare_capture_snapshot(self, fallback_bgr: np.ndarray | None = None) -> tuple[dict | None, str]:
         with self._capture_lock:

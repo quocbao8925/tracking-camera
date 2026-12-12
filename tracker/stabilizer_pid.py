@@ -189,6 +189,7 @@ class AxisIBVSPID:
         kp: float = 1.90,
         ki: float = 0.14,
         kd: float = 0.06,
+        kff: float = 0.0,
         deadband_enter_deg: float = 1.5,
         deadband_exit_deg: float = 5.5,
         max_rate_deg_s: float = 45.0,
@@ -206,6 +207,7 @@ class AxisIBVSPID:
         self.kp = float(kp)
         self.ki = float(ki)
         self.kd = float(kd)
+        self.kff = float(kff)
 
         self.deadband_enter = float(deadband_enter_deg)
         self.deadband_exit = max(self.deadband_enter + 0.4, float(deadband_exit_deg))
@@ -251,6 +253,7 @@ class AxisIBVSPID:
         measurement_age_s: float,
         dt: float,
         force_wake: bool = False,
+        ff_vel_deg_s: float = 0.0,
     ) -> tuple[float, bool]:
         """Update servo angle from 1-Euro filtered optical error `opt_err_deg` (target_deg - center_deg)."""
         # Predict optical error forward across the tiny time since last camera frame (~0-25ms)
@@ -302,7 +305,10 @@ class AxisIBVSPID:
         clamped_derr = max(-35.0, min(35.0, opt_derr_deg_s))
         d_term = self.kd * clamped_derr
 
-        opt_vel_cmd = p_term + self.integral + d_term
+        # Bounded pseudo-feedforward (Smith predictor style) applied ONLY while axis is actively tracking
+        ff_term = max(-18.0, min(18.0, self.kff * float(ff_vel_deg_s))) if self.kff > 0.0 else 0.0
+
+        opt_vel_cmd = p_term + self.integral + d_term + ff_term
         desired_servo_vel = self.sign * opt_vel_cmd
         return self._slew_to_velocity(desired_servo_vel, dt)
 

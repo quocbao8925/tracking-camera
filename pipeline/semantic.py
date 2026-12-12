@@ -41,7 +41,13 @@ def _make_ort_session(model_path: Path, num_threads: int) -> ort.InferenceSessio
     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.log_severity_level = 3
-    return ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    avail = ort.get_available_providers()
+    providers = (
+        ["XnnpackExecutionProvider", "CPUExecutionProvider"]
+        if "XnnpackExecutionProvider" in avail
+        else ["CPUExecutionProvider"]
+    )
+    return ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
 
 
 def _joint_angle_deg(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
@@ -110,17 +116,36 @@ class MediaPipeHandRecognizer:
         self._roi_rr_idx = 0
         self._idle_scan_toggle = 0
 
+        # Reducto-style ego-motion-invariant upper-body ROI motion gate for idle Palm SSD skipping
+        self._prev_motion_patch: np.ndarray | None = None
+        self._prev_motion_key: tuple[str, int] | None = None
+        self._last_palm_scan_t = 0.0
+        self.motion_thresh = 4.5
+        self.idle_heartbeat_sec = 1.4
+        self.skipped_idle_scans = 0
+        self.executed_palm_scans = 0
+
     def detect_palms(self, image_bgr: np.ndarray, score_thresh: float = 0.42, nms_thresh: float = 0.30) -> np.ndarray:
         """Detect palms via 192x192 letterboxed SSD ONNX; returns (M, 19) [x1,y1,x2,y2, 7x(x,y), score]."""
         h, w = image_bgr.shape[:2]
         if h < 8 or w < 8:
             return np.empty((0, 19), dtype=np.float32)
 
+        # Zero-copy 2x stride view on 720p+ frames cuts resize memory traffic on Core 1 with identical 192x192 input
+        if h >= 540 and w >= 960:
+            src_img = image_bgr[::2, ::2]
+            coord_mul = 2.0
+            sh, sw = src_img.shape[:2]
+        else:
+            src_img = image_bgr
+            coord_mul = 1.0
+            sh, sw = h, w
+
         size = self.PALM_INPUT_SIZE
-        ratio = min(float(size) / float(h), float(size) / float(w))
-        rh = max(1, min(size, int(round(h * ratio))))
-        rw = max(1, min(size, int(round(w * ratio))))
-        resized = cv2.resize(image_bgr, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        ratio = min(float(size) / float(sh), float(size) / float(sw))
+        rh = max(1, min(size, int(round(sh * ratio))))
+        rw = max(1, min(size, int(round(sw * ratio))))
+        resized = cv2.resize(src_img, (rw, rh), interpolation=cv2.INTER_LINEAR)
 
         pad_h = size - rh
         pad_w = size - rw
@@ -140,7 +165,7 @@ class MediaPipeHandRecognizer:
         if len(valid_idx) == 0:
             return np.empty((0, 19), dtype=np.float32)
 
-        scale = float(max(w, h))
+        scale = float(max(sw, sh))
         pad_x = float(left) / ratio
         pad_y = float(top) / ratio
 
@@ -150,10 +175,10 @@ class MediaPipeHandRecognizer:
 
         cxy = sub_deltas[:, 0:2] / float(size) + sub_anchors
         wh = sub_deltas[:, 2:4] / float(size)
-        x1 = (cxy[:, 0] - 0.5 * wh[:, 0]) * scale - pad_x
-        y1 = (cxy[:, 1] - 0.5 * wh[:, 1]) * scale - pad_y
-        bw = np.maximum(1.0, wh[:, 0] * scale)
-        bh = np.maximum(1.0, wh[:, 1] * scale)
+        x1 = ((cxy[:, 0] - 0.5 * wh[:, 0]) * scale - pad_x) * coord_mul
+        y1 = ((cxy[:, 1] - 0.5 * wh[:, 1]) * scale - pad_y) * coord_mul
+        bw = np.maximum(1.0, wh[:, 0] * scale * coord_mul)
+        bh = np.maximum(1.0, wh[:, 1] * scale * coord_mul)
 
         boxes_xywh = np.column_stack([x1, y1, bw, bh]).tolist()
         keep = cv2.dnn.NMSBoxes(boxes_xywh, sub_scores.tolist(), score_thresh, nms_thresh, top_k=20)
@@ -163,8 +188,8 @@ class MediaPipeHandRecognizer:
         keep_idx = np.asarray(keep, dtype=np.int64).reshape(-1)
         out_boxes = np.column_stack([x1[keep_idx], y1[keep_idx], x1[keep_idx] + bw[keep_idx], y1[keep_idx] + bh[keep_idx]])
         lm = (sub_deltas[keep_idx, 4:18].reshape(-1, 7, 2) / float(size)) + sub_anchors[keep_idx, None, :]
-        lm[:, :, 0] = lm[:, :, 0] * scale - pad_x
-        lm[:, :, 1] = lm[:, :, 1] * scale - pad_y
+        lm[:, :, 0] = (lm[:, :, 0] * scale - pad_x) * coord_mul
+        lm[:, :, 1] = (lm[:, :, 1] * scale - pad_y) * coord_mul
         out_scores = sub_scores[keep_idx, None].astype(np.float32)
 
         rows = np.concatenate([out_boxes.astype(np.float32), lm.reshape(-1, 14).astype(np.float32), out_scores], axis=1)
@@ -220,9 +245,10 @@ class MediaPipeHandRecognizer:
         angle = math.degrees(radians)
 
         best = self._run_handpose_affine(image_bgr, cx, cy, base_side, angle, shift_y=-0.38, scale=3.0)
-        if best is None or best[1] < 0.60:
+        # Only run wide 3.6x retry for borderline hands [0.28..0.60); skip wasted 27ms 2nd pass on background FPs
+        if best is not None and 0.28 <= best[1] < 0.60:
             wide = self._run_handpose_affine(image_bgr, cx, cy, base_side, angle, shift_y=-0.28, scale=3.6)
-            if wide is not None and (best is None or wide[1] > best[1]):
+            if wide is not None and wide[1] > best[1]:
                 best = wide
 
         if best is None or best[1] < conf_thresh:
@@ -268,9 +294,72 @@ class MediaPipeHandRecognizer:
         p_max = np.array([p_cx + 0.5 * side, p_cy + 0.5 * side], dtype=np.float32)
         return np.r_[p_min, p_max, palm_pts.reshape(-1), float(hand["conf"])].astype(np.float32)
 
-    def reset_cache(self) -> None:
+    def reset_cache(self, clear_motion: bool = False) -> None:
         self._cached_palm = None
         self._bypass_ticks = 0
+        if clear_motion:
+            self._prev_motion_patch = None
+            self._prev_motion_key = None
+
+    def _check_motion_gate(
+        self,
+        image_bgr: np.ndarray,
+        active_tracks: list[tuple[int, list[float], float, bool]] | None,
+        locked_id: int | None,
+        now: float,
+    ) -> bool:
+        """Reducto-inspired ego-motion-invariant upper-body ROI diff gate to skip idle Palm SSD scans."""
+        h, w = image_bgr.shape[:2]
+        live = [t for t in (active_tracks or []) if not t[3]]
+        chosen = None
+        if live:
+            if locked_id is not None:
+                chosen = next((t for t in live if int(t[0]) == int(locked_id)), None)
+            if chosen is None:
+                cx_ref, cy_ref = 0.5 * w, 0.5 * h
+                chosen = min(
+                    live,
+                    key=lambda t: (0.5 * (t[1][0] + t[1][2]) - cx_ref) ** 2 + (0.5 * (t[1][1] + t[1][3]) - cy_ref) ** 2,
+                )
+
+        if chosen is not None:
+            x1, y1, x2, y2 = [float(v) for v in chosen[1]]
+            bw = max(1.0, x2 - x1)
+            bh = max(1.0, y2 - y1)
+            rx1 = max(0, int(round(x1 - 0.45 * bw)))
+            rx2 = min(w, int(round(x2 + 0.45 * bw)))
+            ry1 = max(0, int(round(y1 - 0.25 * bh)))
+            ry2 = min(h, int(round(y1 + 0.65 * bh)))
+            if (rx2 - rx1) >= 24 and (ry2 - ry1) >= 24:
+                roi_g = image_bgr[ry1:ry2:2, rx1:rx2:2, 1]
+                cur_patch = cv2.resize(roi_g, (48, 48), interpolation=cv2.INTER_AREA)
+                cur_key = ("roi", int(chosen[0]))
+            else:
+                cur_patch = cv2.resize(image_bgr[::4, ::4, 1], (64, 36), interpolation=cv2.INTER_AREA)
+                cur_key = ("full", 0)
+        else:
+            cur_patch = cv2.resize(image_bgr[::4, ::4, 1], (64, 36), interpolation=cv2.INTER_AREA)
+            cur_key = ("full", 0)
+
+        prev_patch = self._prev_motion_patch
+        prev_key = self._prev_motion_key
+        self._prev_motion_patch = cur_patch
+        self._prev_motion_key = cur_key
+
+        if (
+            prev_patch is not None
+            and prev_key == cur_key
+            and prev_patch.shape == cur_patch.shape
+            and (now - self._last_palm_scan_t) < self.idle_heartbeat_sec
+        ):
+            motion = float(np.mean(np.abs(cur_patch.astype(np.int16) - prev_patch.astype(np.int16))))
+            if motion < self.motion_thresh:
+                self.skipped_idle_scans += 1
+                return False
+
+        self._last_palm_scan_t = now
+        self.executed_palm_scans += 1
+        return True
 
     @staticmethod
     def _is_distinct_hand(existing: list[dict], cand: dict) -> bool:
@@ -293,7 +382,9 @@ class MediaPipeHandRecognizer:
         offset_xy: tuple[float, float] = (0.0, 0.0),
     ) -> None:
         ox, oy = offset_xy
-        for palm in palms[:3]:
+        # Dynamic num_hands palm cap: top-1 palm in single-hand mode, top-2 when checking TWO_PALMS
+        max_palms = 2 if max_hands >= 2 else 1
+        for palm in palms[:max_palms]:
             if ox != 0.0 or oy != 0.0:
                 palm_full = palm.copy()
                 palm_full[0] += ox
@@ -316,6 +407,8 @@ class MediaPipeHandRecognizer:
             elif gesture == "PEACE_SIGN":
                 if self._is_distinct_hand(peace_hands, hand) and len(peace_hands) < max_hands:
                     peace_hands.append(hand)
+                    if max_hands == 1:
+                        break
 
     def _search_person_roi(
         self,
@@ -391,30 +484,35 @@ class MediaPipeHandRecognizer:
                     return hand, gesture, None
             self.reset_cache()
 
+        req_hands = 2 if check_two_palms else 1
         open_hands: list[dict] = []
         peace_hands: list[dict] = []
         if light_idle:
+            if not self._check_motion_gate(image_bgr, active_tracks, locked_id, time.monotonic()):
+                return None, "NONE", None
             self._idle_scan_toggle ^= 1
             if self._idle_scan_toggle == 1 and active_tracks:
-                roi_open, roi_peace = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=2)
-                open_hands.extend(roi_open[:2])
-                peace_hands.extend(roi_peace[:2])
+                roi_open, roi_peace = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=req_hands)
+                open_hands.extend(roi_open[:req_hands])
+                peace_hands.extend(roi_peace[:req_hands])
             else:
                 palms = self.detect_palms(image_bgr, score_thresh=0.38, nms_thresh=0.30)
-                self._collect_gestures(image_bgr, palms, open_hands, peace_hands, max_hands=2)
+                self._collect_gestures(image_bgr, palms, open_hands, peace_hands, max_hands=req_hands)
         else:
+            self._last_palm_scan_t = time.monotonic()
+            self.executed_palm_scans += 1
             palms = self.detect_palms(image_bgr, score_thresh=0.38, nms_thresh=0.30)
-            self._collect_gestures(image_bgr, palms, open_hands, peace_hands, max_hands=2)
+            self._collect_gestures(image_bgr, palms, open_hands, peace_hands, max_hands=req_hands)
 
             if active_tracks and ((len(open_hands) == 0 and len(peace_hands) == 0) or (check_two_palms and len(open_hands) < 2)):
-                roi_open, roi_peace = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=2)
+                roi_open, roi_peace = self._search_person_roi(image_bgr, active_tracks, locked_id, max_hands=req_hands)
                 for rh in roi_open:
                     if self._is_distinct_hand(open_hands, rh):
                         open_hands.append(rh)
-                        if len(open_hands) >= 2:
+                        if len(open_hands) >= req_hands:
                             break
                 for ph in roi_peace:
-                    if self._is_distinct_hand(peace_hands, ph) and len(peace_hands) < 2:
+                    if self._is_distinct_hand(peace_hands, ph) and len(peace_hands) < req_hands:
                         peace_hands.append(ph)
 
         if len(open_hands) >= 2:
@@ -1467,7 +1565,7 @@ class SemanticWorkerThread(threading.Thread):
                     continue
                 if self._reset_hand_cache_req.is_set():
                     self._reset_hand_cache_req.clear()
-                    self._hand_rec.reset_cache()
+                    self._hand_rec.reset_cache(clear_motion=True)
                     self._last_hand_res = (None, "NONE", None)
                 frame_bgr, active_tracks, framing_mode, locked_id, reid_urgent = item
                 now = time.monotonic()

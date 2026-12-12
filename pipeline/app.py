@@ -151,18 +151,38 @@ def main() -> None:
         coast_hold_frames=8,
     )
 
+    # AdaScale companion fast model auto-discovery (e.g. model_occ_256x416 paired with model_occ_320x576)
+    fast_model_path: Path | None = None
+    if args.adaptive_scale:
+        if args.fast_model:
+            cand = Path(args.fast_model)
+            if (cand / "model.ncnn.param").is_file() and (cand / "model.ncnn.bin").is_file() and cand.resolve() != model_path.resolve():
+                fast_model_path = cand
+        elif model_hw[0] >= 300 and model_hw[1] >= 500:
+            sibling = model_path.parent / "model_occ_256x416"
+            if (sibling / "model.ncnn.param").is_file() and (sibling / "model.ncnn.bin").is_file() and sibling.resolve() != model_path.resolve():
+                fast_model_path = sibling
+
     det_worker = DetectorWorkerProcess(
         model_path, args.ncnn_threads, args.conf, args.nms_iou,
         args.width, args.height, args.enable_clahe, stop, args.pin_cores,
+        fast_model_dir=fast_model_path,
     )
     det_worker.start()
-    det_worker.ready.wait(timeout=12.0)
+    det_worker.ready.wait(timeout=15.0)
     if det_worker.error:
         det_worker.join(timeout=2.0)
         raise det_worker.error
     ai_res_str = f"{det_worker.in_hw[1]}x{det_worker.in_hw[0]}"
     cam_res_str = f"{args.width}x{args.height}"
-    print(f"[Model] Loaded NCNN FP16 '{model_name}' input={ai_res_str} (process-shm, {args.ncnn_threads}T)", flush=True)
+    if det_worker.has_fast_model and det_worker.fast_in_hw is not None:
+        fast_res_str = f"{det_worker.fast_in_hw[1]}x{det_worker.fast_in_hw[0]}"
+        print(
+            f"[Model] Loaded NCNN FP16 '{model_name}' AdaScale={ai_res_str}<->{fast_res_str} (process-shm, {args.ncnn_threads}T)",
+            flush=True,
+        )
+    else:
+        print(f"[Model] Loaded NCNN FP16 '{model_name}' input={ai_res_str} (process-shm, {args.ncnn_threads}T)", flush=True)
 
     sem_worker: SemanticWorkerThread | None = None
     sem_dir = Path(args.semantic_dir)
@@ -293,6 +313,11 @@ def main() -> None:
     res_seq = 0
     frames_since_det = 999
     empty_det_streak = 0
+    use_fast_scale = False
+    fast_scale_streak = 0
+    last_det_t_cap = boot_t
+    ff_pan_deg_s = 0.0
+    ff_tilt_deg_s = 0.0
     prev_frame_servo: tuple[float, float] | None = None
     last_locked_id: int | None = None
     cached_detections: list = []
@@ -345,6 +370,10 @@ def main() -> None:
                 tracker.locked_id = None
                 euro_pan.reset()
                 euro_tilt.reset()
+                ff_pan_deg_s = 0.0
+                ff_tilt_deg_s = 0.0
+                use_fast_scale = False
+                fast_scale_streak = 0
                 last_locked_id = None
                 prev_frame_servo = None
                 cached_detections = []
@@ -399,7 +428,7 @@ def main() -> None:
             can_submit = (frames_since_det >= eff_k) and ((eff_k == 1) or (not det_worker.busy))
             if can_submit:
                 det_lores = lores_bgr if lores_bgr is not None else main_bgr
-                det_worker.submit(f_seq, t_cap, det_lores, lux=lux)
+                det_worker.submit(f_seq, t_cap, det_lores, lux=lux, use_fast_scale=use_fast_scale)
                 frames_since_det = 0
 
             frames_since_det += 1
@@ -407,6 +436,7 @@ def main() -> None:
             # 4. Update SpeakerFastTracker (ego-aligning 1-frame async detections) OR predict_only()
             if fresh_det is not None:
                 _, det_t_cap, dets_xywh, det_ms = fresh_det
+                last_det_t_cap = det_t_cap
                 det_ms_ema = det_ms if det_ms_ema <= 0 else (0.85 * det_ms_ema + 0.15 * det_ms)
                 ai_ts.append(time.monotonic())
                 cached_detections = dets_xywh
@@ -429,6 +459,27 @@ def main() -> None:
                     tracker_in = np.empty((0, 6), dtype=np.float64)
 
                 tracks = tracker.update(tracker_in)
+
+                # AdaScale dual-resolution hysteresis controller (416x256 close/medium <-> 576x320 far/dim/crowd)
+                if det_worker.has_fast_model:
+                    live_boxes_h = [float(t[3] - t[1]) for t in tracks if not t[5]]
+                    n_live_as = len(live_boxes_h)
+                    min_h_ratio = (min(live_boxes_h) / max(1.0, float(args.height))) if n_live_as > 0 else 0.0
+                    if (
+                        empty_det_streak >= 2
+                        or n_live_as == 0
+                        or n_live_as >= 4
+                        or min_h_ratio <= 0.25
+                        or det_worker.clahe_active
+                    ):
+                        use_fast_scale = False
+                        fast_scale_streak = 0
+                    elif min_h_ratio >= 0.34:
+                        fast_scale_streak += 1
+                        if fast_scale_streak >= 15:
+                            use_fast_scale = True
+                    else:
+                        fast_scale_streak = 0
             else:
                 tracks = tracker.predict_only()
 
@@ -635,16 +686,55 @@ def main() -> None:
             if prev_manual_mode and not cur_manual_mode:
                 euro_pan.reset()
                 euro_tilt.reset()
+                ff_pan_deg_s = 0.0
+                ff_tilt_deg_s = 0.0
             prev_manual_mode = cur_manual_mode
             if cur_manual_mode:
-                pass
+                ff_pan_deg_s = 0.0
+                ff_tilt_deg_s = 0.0
             elif hub_anchor is not None:
-                opt_x_deg, opt_y_deg = cam_model.pixel_to_angle_deg(hub_anchor[0], hub_anchor[1])
+                # Smith-like vision+servo delay extrapolation + velocity feedforward on live primary track
+                ctrl_u, ctrl_v = float(hub_anchor[0]), float(hub_anchor[1])
+                raw_ff_x, raw_ff_y = 0.0, 0.0
+                primary_tid: int | None = None
+                if framing_mode == "speaker" and tracker.locked_id is not None:
+                    primary_tid = int(tracker.locked_id)
+                elif framing_mode == "group":
+                    live_g = [t for t in tracks if not t[5]]
+                    if len(live_g) == 1:
+                        primary_tid = int(live_g[0][4])
+                if primary_tid is not None:
+                    p_trk = next((t for t in tracker.tracks if int(t.track_id) == primary_tid), None)
+                    if p_trk is not None and p_trk.hits >= 3 and p_trk.time_since_update == 0 and not p_trk.is_occluded:
+                        step_rate = max(12.0, min(60.0, pipeline_fps if pipeline_fps > 10.0 else float(args.fps)))
+                        vx_s = float(p_trk.kf.x[4, 0]) * step_rate
+                        vy_s = float(p_trk.kf.x[5, 0]) * step_rate
+                        if math.hypot(vx_s, vy_s) >= 25.0:
+                            tau_pred = min(0.065, max(0.0, (time.monotonic() - last_det_t_cap) + 0.020))
+                            ctrl_u += max(-24.0, min(24.0, vx_s * tau_pred))
+                            ctrl_v += max(-14.0, min(14.0, vy_s * tau_pred))
+                            cand_ff_x = math.degrees(vx_s / max(1.0, cam_model.fx))
+                            cand_ff_y = math.degrees(vy_s / max(1.0, cam_model.fy))
+                            raw_ff_x = cand_ff_x if abs(cand_ff_x) >= 2.5 else 0.0
+                            raw_ff_y = cand_ff_y if abs(cand_ff_y) >= 2.5 else 0.0
+                ff_pan_deg_s = 0.70 * ff_pan_deg_s + 0.30 * raw_ff_x if raw_ff_x != 0.0 else (0.50 * ff_pan_deg_s)
+                ff_tilt_deg_s = 0.70 * ff_tilt_deg_s + 0.30 * raw_ff_y if raw_ff_y != 0.0 else (0.50 * ff_tilt_deg_s)
+                if abs(ff_pan_deg_s) < 0.5:
+                    ff_pan_deg_s = 0.0
+                if abs(ff_tilt_deg_s) < 0.5:
+                    ff_tilt_deg_s = 0.0
+
+                opt_x_deg, opt_y_deg = cam_model.pixel_to_angle_deg(ctrl_u, ctrl_v)
                 filt_ex, dex = euro_pan.filter(opt_x_deg, t_cap)
                 filt_ey, dey = euro_tilt.filter(opt_y_deg, t_cap)
                 if servo:
-                    servo.publish_optical_error(filt_ex, dex, filt_ey, dey, time.monotonic(), force_wake=border_crowded)
+                    servo.publish_optical_error(
+                        filt_ex, dex, filt_ey, dey, time.monotonic(),
+                        force_wake=border_crowded, ff_x=ff_pan_deg_s, ff_y=ff_tilt_deg_s,
+                    )
             else:
+                ff_pan_deg_s = 0.0
+                ff_tilt_deg_s = 0.0
                 if servo:
                     servo.hold_position()
 
@@ -664,12 +754,13 @@ def main() -> None:
                 cached_temp_c = read_cpu_temp_c()
                 last_temp_t = now
 
+            cur_ai_res_str = f"{det_worker.active_in_hw[1]}x{det_worker.active_in_hw[0]}"
             need_stream_push = bool(stream) and ((now - last_stream_push_t) >= stream_push_interval)
             if show_preview or need_stream_push:
                 cur_tracker_label = (
-                    "FastTracker-CG+OSNet"
+                    "FastTracker-CG+OC+OSNet"
                     if (framing_mode == "speaker" and sem_worker is not None)
-                    else "FastTracker-CG (Group)"
+                    else "FastTracker-CG+OC (Group)"
                 )
                 hud_prefix = f"Pipeline:{pipeline_fps:4.1f} FPS | AI:{ai_fps:4.1f} FPS | People:{n_people}"
                 use_cap_banner = bool(cap_banner_text and now < cap_banner_until and cap_banner_until >= sem_snap.banner_until)
@@ -681,7 +772,7 @@ def main() -> None:
                     "ai_fps": ai_fps,
                     "effective_k": eff_k,
                     "model": model_name,
-                    "ai_res": ai_res_str,
+                    "ai_res": cur_ai_res_str,
                     "cam_res": cam_res_str,
                     "tracker": cur_tracker_label,
                     "framing_mode": framing_mode,
@@ -716,7 +807,7 @@ def main() -> None:
                         "pipeline_fps": round(pipeline_fps, 1),
                         "ai_fps": round(ai_fps, 1),
                         "model": model_name,
-                        "ai_res": ai_res_str,
+                        "ai_res": cur_ai_res_str,
                         "cam_res": cam_res_str,
                         "tracker": cur_tracker_label,
                         "fov_mode": "natural" if use_natural_fov else "wide",
@@ -782,7 +873,7 @@ def main() -> None:
                 temp_c = cached_temp_c
                 z_val = stream.current_zoom if stream else 1.0
                 print(
-                    f"frames={total_frames} pipeline_fps={pipeline_fps:.1f} ai_fps={ai_fps:.1f} k={eff_k} "
+                    f"frames={total_frames} pipeline_fps={pipeline_fps:.1f} ai_fps={ai_fps:.1f} scale={cur_ai_res_str} k={eff_k} "
                     f"mode={framing_mode} lock={tracker.locked_id} reid={sem_snap.reid_state}({sem_snap.reid_sim:.2f}) "
                     f"people={n_people} zoom={z_val:.2f}x hand={sem_snap.gesture_raw} "
                     f"servo={servo_state}({pan_d:.1f},{tilt_d:.1f}) duty={duty_d:.0f}% temp={temp_c:.1f}C",

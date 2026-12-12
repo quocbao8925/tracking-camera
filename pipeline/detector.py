@@ -138,6 +138,7 @@ def _detector_process_main(
     shm_name: str,
     slot_bytes: int,
     model_dir_str: str,
+    fast_model_dir_str: str | None,
     threads: int,
     conf: float,
     nms_iou: float,
@@ -157,10 +158,25 @@ def _detector_process_main(
     shm: shared_memory.SharedMemory | None = None
     try:
         shm = shared_memory.SharedMemory(name=shm_name)
-        detector = YoloNcnnFast(model_dir_str, threads, conf, nms_iou, enable_clahe=enable_clahe)
-        dummy = np.full((detector.in_h, detector.in_w, 3), 114, dtype=np.uint8)
-        detector.detect(dummy, out_w, out_h)
-        res_send.send(("READY", int(detector.in_h), int(detector.in_w)))
+        hi_detector = YoloNcnnFast(model_dir_str, threads, conf, nms_iou, enable_clahe=enable_clahe)
+        dummy_hi = np.full((hi_detector.in_h, hi_detector.in_w, 3), 114, dtype=np.uint8)
+        hi_detector.detect(dummy_hi, out_w, out_h)
+
+        lo_detector: YoloNcnnFast | None = None
+        if fast_model_dir_str:
+            lo_detector = YoloNcnnFast(fast_model_dir_str, threads, conf, nms_iou, enable_clahe=enable_clahe)
+            dummy_lo = np.full((lo_detector.in_h, lo_detector.in_w, 3), 114, dtype=np.uint8)
+            lo_detector.detect(dummy_lo, out_w, out_h)
+
+        res_send.send(
+            (
+                "READY",
+                int(hi_detector.in_h),
+                int(hi_detector.in_w),
+                int(lo_detector.in_h) if lo_detector is not None else 0,
+                int(lo_detector.in_w) if lo_detector is not None else 0,
+            )
+        )
 
         while not stop_ev.is_set():
             if not req_recv.poll(0.25):
@@ -175,7 +191,7 @@ def _detector_process_main(
             if msg is None or stop_ev.is_set():
                 break
 
-            slot_idx, frame_seq, t_cap, sh, sw, lux = msg
+            slot_idx, frame_seq, t_cap, sh, sw, lux, use_fast = msg
             child_reading_slot.value = int(slot_idx)
             src_view = np.ndarray(
                 (int(sh), int(sw), 3),
@@ -184,13 +200,25 @@ def _detector_process_main(
                 offset=int(slot_idx) * int(slot_bytes),
             )
 
+            active_det = lo_detector if (use_fast and lo_detector is not None) else hi_detector
             t0 = time.perf_counter()
-            dets = detector.detect(src_view, out_w, out_h, lux=float(lux))
+            dets = active_det.detect(src_view, out_w, out_h, lux=float(lux))
 
             child_reading_slot.value = -1
             det_ms = (time.perf_counter() - t0) * 1000.0
             try:
-                res_send.send(("RES", int(frame_seq), float(t_cap), dets, float(det_ms), bool(detector.clahe_active)))
+                res_send.send(
+                    (
+                        "RES",
+                        int(frame_seq),
+                        float(t_cap),
+                        dets,
+                        float(det_ms),
+                        bool(active_det.clahe_active),
+                        int(active_det.in_h),
+                        int(active_det.in_w),
+                    )
+                )
             except (BrokenPipeError, EOFError, OSError):
                 break
     except Exception as exc:
@@ -226,8 +254,10 @@ class DetectorWorkerProcess:
         enable_clahe: bool,
         stop: threading.Event,
         pin_cores: bool = True,
+        fast_model_dir: str | Path | None = None,
     ) -> None:
         self.model_dir = Path(model_dir)
+        self.fast_model_dir = Path(fast_model_dir) if fast_model_dir else None
         self.threads = int(threads)
         self.conf = float(conf)
         self.nms_iou = float(nms_iou)
@@ -238,6 +268,11 @@ class DetectorWorkerProcess:
         self.pin_cores = bool(pin_cores)
 
         self.in_hw = parse_model_imgsz(self.model_dir, default_hw=(320, 576))
+        self.active_in_hw = self.in_hw
+        self.fast_in_hw: tuple[int, int] | None = (
+            parse_model_imgsz(self.fast_model_dir, default_hw=(256, 416)) if self.fast_model_dir else None
+        )
+        self.has_fast_model = self.fast_model_dir is not None
         self._slot_bytes = (int(self.in_hw[0]) + 16) * (int(self.in_hw[1]) + 16) * 3
         self._ctx = multiprocessing.get_context("spawn")
         self._shm = shared_memory.SharedMemory(create=True, size=3 * self._slot_bytes)
@@ -273,6 +308,7 @@ class DetectorWorkerProcess:
                     self._shm.name,
                     self._slot_bytes,
                     str(self.model_dir),
+                    str(self.fast_model_dir) if self.fast_model_dir else None,
                     self.threads,
                     self.conf,
                     self.nms_iou,
@@ -310,6 +346,13 @@ class DetectorWorkerProcess:
                 msg = self._res_recv.recv()
                 if msg and msg[0] == "READY":
                     self.in_hw = (int(msg[1]), int(msg[2]))
+                    self.active_in_hw = self.in_hw
+                    if len(msg) >= 5 and int(msg[3]) > 0 and int(msg[4]) > 0:
+                        self.fast_in_hw = (int(msg[3]), int(msg[4]))
+                        self.has_fast_model = True
+                    else:
+                        self.fast_in_hw = None
+                        self.has_fast_model = False
                 elif msg and msg[0] == "ERR":
                     self.error = RuntimeError(msg[1])
                     self.stop.set()
@@ -328,6 +371,7 @@ class DetectorWorkerProcess:
         t_cap: float,
         lores_bgr: np.ndarray,
         lux: float = 80.0,
+        use_fast_scale: bool = False,
     ) -> int:
         if self._closed or self.stop.is_set():
             return self._last_submitted_seq
@@ -347,7 +391,7 @@ class DetectorWorkerProcess:
         self._last_submitted_seq = int(frame_seq)
         self.busy = True
         try:
-            self._req_send.send((write_slot, int(frame_seq), float(t_cap), sh, sw, float(lux)))
+            self._req_send.send((write_slot, int(frame_seq), float(t_cap), sh, sw, float(lux), bool(use_fast_scale and self.has_fast_model)))
         except (BrokenPipeError, OSError):
             pass
         return self._last_submitted_seq
@@ -362,7 +406,9 @@ class DetectorWorkerProcess:
                     continue
                 tag = msg[0]
                 if tag == "RES":
-                    _, frame_seq, t_cap, dets, det_ms, clahe_active = msg
+                    _, frame_seq, t_cap, dets, det_ms, clahe_active = msg[:6]
+                    if len(msg) >= 8:
+                        self.active_in_hw = (int(msg[6]), int(msg[7]))
                     self._res_item = (int(frame_seq), float(t_cap), dets, float(det_ms))
                     self._res_seq += 1
                     self.clahe_active = bool(clahe_active)

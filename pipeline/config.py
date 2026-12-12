@@ -38,6 +38,8 @@ def parse_args():
     p.add_argument("--fps", type=int, default=56, help="Target camera & tracking FPS (default: 56 preserves live Wide FOV 120 deg switch)")
     p.add_argument("--frame-skip", type=int, default=1, help="Base YOLO interval k (default: 1 continuous with GIL-free process); FastTracker predicts on every frame")
     p.add_argument("--no-adaptive-skip", action="store_false", dest="adaptive_skip", help="Disable smart k=1..3 pacing")
+    p.add_argument("--no-adaptive-scale", action="store_false", dest="adaptive_scale", help="Disable AdaScale dual-resolution switching (256x416 <-> 320x576)")
+    p.add_argument("--fast-model", default="", help="Optional companion fast NCNN model dir for AdaScale (auto-detects model_occ_256x416)")
     p.add_argument(
         "--framing-mode",
         choices=("group", "speaker"),

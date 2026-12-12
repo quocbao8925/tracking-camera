@@ -14,6 +14,7 @@ Key Architectural Innovations over ByteTrack:
    - Retains tracks during prolonged podium, pillar, or presenter occlusions.
 """
 
+import math
 import numpy as np
 from collections import deque
 
@@ -277,6 +278,11 @@ class FastTrack:
         self.state_history = deque(maxlen=60)
         self.state_history.append(self.kf.x.copy())
 
+        # OC-SORT observation history for ORU virtual-trajectory re-update & OCM angular momentum
+        init_obs = xyxy2xywh(bbox).astype(np.float64)
+        self.last_obs: np.ndarray | None = init_obs.copy()
+        self.obs_history: deque[np.ndarray] = deque([init_obs.copy()], maxlen=4)
+
         # Smooth group-framing membership weight in [0.0, 1.0] for jump-free entry/exit
         self.group_weight = 0.0
 
@@ -293,16 +299,52 @@ class FastTrack:
         return xywh2xyxy(predicted_box)
 
     def shift_ego(self, dx: float, dy: float) -> None:
-        """Compensate track state and occlusion history for camera pan/tilt rotation."""
+        """Compensate track state, occlusion history, and OC-SORT observations for camera pan/tilt rotation."""
         if abs(dx) < 1e-6 and abs(dy) < 1e-6:
             return
         self.kf.shift_ego(dx, dy)
         for state in self.state_history:
             state[0, 0] += dx
             state[1, 0] += dy
+        if self.last_obs is not None:
+            self.last_obs[0] += dx
+            self.last_obs[1] += dy
+        for obs in self.obs_history:
+            obs[0] += dx
+            obs[1] += dy
+
+    def obs_velocity_dir(self) -> tuple[float, float] | None:
+        """Return unit observation-centric direction vector (OC-SORT OCM) when target displacement >= 3 px."""
+        if len(self.obs_history) < 2:
+            return None
+        p0 = self.obs_history[0]
+        p1 = self.obs_history[-1]
+        dx = float(p1[0] - p0[0])
+        dy = float(p1[1] - p0[1])
+        norm = math.hypot(dx, dy)
+        if norm < 3.0:
+            return None
+        return dx / norm, dy / norm
 
     def update(self, bbox, score):
-        self.kf.update(xyxy2xywh(bbox))
+        gap = int(self.time_since_update)
+        z_new = xyxy2xywh(bbox).astype(np.float64)
+
+        # OC-SORT ORU (Observation-centric Re-Update): eliminate velocity drift accumulated during occlusion/coast
+        if gap >= 2 and self.last_obs is not None:
+            z_prev = self.last_obs.copy()
+            steps = min(gap, 8)
+            self.kf.x[:4, 0] = z_prev
+            self.kf.x[4:8, 0] = (z_new - z_prev) / float(gap)
+            for k in range(1, steps):
+                alpha = float(k) / float(steps)
+                z_virt = (1.0 - alpha) * z_prev + alpha * z_new
+                self.kf.predict()
+                self.kf.update(z_virt)
+
+        self.kf.update(z_new)
+        self.last_obs = z_new.copy()
+        self.obs_history.append(z_new.copy())
         self.score = score
         self.time_since_update = 0
         self.is_lost = False
@@ -547,9 +589,9 @@ class SpeakerFastTracker:
         for track in self.tracks:
             track.predict()
 
-        # 3. First Association: High-score detections
+        # 3. First Association: High-score detections (with OC-SORT OCM momentum disambiguation)
         matched_1, unmatched_tracks_1, unmatched_high = self._associate(
-            self.tracks, high_dets, iou_threshold=0.4
+            self.tracks, high_dets, iou_threshold=0.4, use_ocm=True, ocm_weight=0.12
         )
 
         matched_tracks = []
@@ -785,8 +827,8 @@ class SpeakerFastTracker:
             else:
                 t.group_weight = max(0.0, t.group_weight - step_out)
 
-    def _associate(self, tracks, detections, iou_threshold):
-        """Greedy matching based on IoU distance."""
+    def _associate(self, tracks, detections, iou_threshold, use_ocm: bool = False, ocm_weight: float = 0.12):
+        """Greedy matching based on IoU (optionally refined by OC-SORT Observation-Centric Momentum)."""
         if len(tracks) == 0 or len(detections) == 0:
             return [], list(tracks), list(detections)
 
@@ -800,6 +842,27 @@ class SpeakerFastTracker:
                 for j, det in enumerate(detections):
                     iou_matrix[i, j] = get_iou(track.bbox, det["bbox"])
 
+        score_matrix = iou_matrix.copy()
+        if use_ocm and ocm_weight > 0.0:
+            for i, track in enumerate(tracks):
+                v_obs = track.obs_velocity_dir()
+                if v_obs is None or track.last_obs is None:
+                    continue
+                ox, oy = float(track.last_obs[0]), float(track.last_obs[1])
+                for j, det in enumerate(detections):
+                    if iou_matrix[i, j] < iou_threshold:
+                        continue
+                    db = det["bbox"]
+                    dcx = 0.5 * (float(db[0]) + float(db[2]))
+                    dcy = 0.5 * (float(db[1]) + float(db[3]))
+                    cdx, cdy = dcx - ox, dcy - oy
+                    cnorm = math.hypot(cdx, cdy)
+                    if cnorm < 3.0:
+                        continue
+                    cos_sim = max(-1.0, min(1.0, (v_obs[0] * cdx + v_obs[1] * cdy) / cnorm))
+                    vdc = math.acos(cos_sim) / math.pi  # 0.0 aligned -> 1.0 opposite
+                    score_matrix[i, j] = iou_matrix[i, j] - ocm_weight * vdc * float(det["score"])
+
         matched_pairs = []
         unmatched_tracks = set(range(len(tracks)))
         unmatched_dets = set(range(len(detections)))
@@ -807,15 +870,15 @@ class SpeakerFastTracker:
         while True:
             if len(unmatched_tracks) == 0 or len(unmatched_dets) == 0:
                 break
-            max_iou = -1.0
+            best_score = -1e9
             best_i, best_j = -1, -1
             for i in unmatched_tracks:
                 for j in unmatched_dets:
-                    if iou_matrix[i, j] > max_iou:
-                        max_iou = iou_matrix[i, j]
+                    if iou_matrix[i, j] >= iou_threshold and score_matrix[i, j] > best_score:
+                        best_score = score_matrix[i, j]
                         best_i, best_j = i, j
 
-            if max_iou < iou_threshold:
+            if best_i < 0:
                 break
 
             matched_pairs.append((tracks[best_i], detections[best_j]))
