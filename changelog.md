@@ -1,69 +1,69 @@
-# Changelog — `refactor/core-pipeline`
+# Changelog — `refactor/pipeline-optimizations`
 
-- **Nhánh:** `refactor/core-pipeline`
-- **Commit mới nhất trước changelog:** `1a2d9f1` (`feat: merge manual PTZ, mode toggle, strict 5-finger gesture from develop and fix speaker-mode hand latency`)
-- **Tách nhánh từ:** `develop/mediapipe-osnet` (`928c9d5`, đồng thời merge tính năng từ `b1f5f40`)
-- **Thay đổi trong đợt merge + fix (`796eb62..1a2d9f1`):** `6 files changed, 862 insertions(+), 68 deletions(-)`
-- **Tổng thay đổi code so với `develop/mediapipe-osnet` checkpoint (`928c9d5..1a2d9f1`, chưa tính `changelog.md`):** `11 files changed, 1035 insertions(+), 1007 deletions(-)`
-- **Tổng thay đổi code so với `main` (`b7cd5a6..1a2d9f1`, chưa tính `changelog.md`):** `14 files changed, 4483 insertions(+), 1464 deletions(-)`
-- **Quy mô codebase:** `6,432` dòng (tăng phần UI/PTZ thủ công từ `b1f5f40` nhưng vẫn giữ tinh gọn OSNet-only, ẩn xương tay HUD, bỏ Fovea/Windows fallback)
+- **Nhánh:** `refactor/pipeline-optimizations`
+- **Commit code chính:** `e39ed99` (`perf: add AdaScale dual-res, Reducto motion gate, dynamic num_hands, OC-SORT ORU/OCM, Smith FF, and libjpeg-turbo NEON`)
+- **Tách nhánh từ:** `refactor/core-pipeline` (`77bae54`, giữ nguyên không thay đổi `refactor/core-pipeline`, `develop/mediapipe-osnet`, `main`, và tag `checkpoint-mediapipe-osnet`)
+- **Phạm vi thay đổi (`77bae54..e39ed99`):** `8 files changed, 545 insertions(+), 100 deletions(-)` (không áp dụng lượng tử hóa INT8 theo yêu cầu)
+- **Quy mô codebase:** `6,877` dòng
 
 ---
 
-## 1. Merge tính năng mới từ `develop/mediapipe-osnet` (`b1f5f40`) & sửa nhận tay yếu ở `SPEAKER` mode (`1a2d9f1`)
+## 1. Năm nhóm tối ưu đã triển khai (`e39ed99`)
 
-1. **Điều khiển PTZ thủ công & chuyển Mode trực tiếp trên Web UI (`pipeline/servo.py`, `tracker/stabilizer_pid.py`, `pipeline/stream.py`, `pipeline/app.py`, `tracker/fasttracker_constant_gain.py`):**
-   - Thêm bảng `Manual Control` trên Web UI với D-pad giữ/bước (`3°` / `6°` / `12°`), nút `CTR`, chuyển `Manual PTZ: OFF/ON`, nút `Mode: GROUP ↔ SPEAKER` (`/toggle_mode`), chuyển nhanh người đang lock `Next Speaker [N]`, và phím tắt `[M]`, `[T]`, `[N]`, `[H]`, `[WASD]` / mũi tên.
-   - Bổ sung `ServoThread.handle_manual_command()`, `AxisIBVSPID.step_to_angle()` với `max_speed_deg_s` & `settle_tol_deg`, trạng thái `MANUAL` / `MANUAL-QUIET` trên thanh HUD, và `SpeakerFastTracker.set_speaker_standby()`.
-   - Tích hợp `SemanticWorkerThread.request_speaker_lock()` / `_enroll_and_lock_track()` / `_process_manual_lock_request()` **thuần OSNet x0.25** (không mang lại YuNet/SFace hay Torso H-S Histogram).
-2. **Bộ lọc 5 ngón `OPEN_PALM` chặt chẽ hơn (`pipeline/semantic.py`):**
-   - Bổ sung `_vec_angle_deg()` và các ràng buộc scale (`palm_sz_2d >= 26`), hướng thẳng đứng, góc duỗi từng ngón (`>= 145°/135°`), ngón cái (`>= 138°`) và độ xòe 5 ngón (`>= 48°`) để chặn triệt để nhận nhầm trên áo/mặt/tay đang gõ phím.
-3. **Sửa nguyên nhân MediaPipe yếu trong chế độ `SPEAKER` lock (`pipeline/semantic.py`):**
-   - Bật `light_idle = not hand_active` cho **cả `SPEAKER` mode** (trước đó `light_idle=False` bắt `detect_hands()` chạy 2 mạng Palm SSD liên tiếp ~`92 ms`/tick).
-   - Thêm `defer_periodic=(self._hold_action is not None)` cho `_run_reid_triggers()`: tạm hoãn OSNet audit định kỳ lúc người dùng đang giơ tay đếm giây, tránh nghẽn luồng tay trên Core 1.
-   - Nới ngưỡng giữ nhịp `_update_hold_fsm()` từ `0.35s` lên `0.45s` để tránh rớt sang `PAUSED` khi Core 1 có jitter ngắn.
+1. **AdaScale Dual-Resolution Detector cho Cores 2–3 (`pipeline/config.py`, `pipeline/detector.py`, `pipeline/app.py`):**
+   - Nạp sẵn cả 2 mạng NCNN FP16 (`model_occ_320x576` + `model_occ_256x416`, tổng ~`4.4 MB`, chuyển đổi tức thì `0 ms`) ngay trong `DetectorWorkerProcess`.
+   - Bộ điều khiển hysteresis chuyển `576×320 → 416×256` khi có người ở cự ly gần/trung (`min_h_ratio >= 0.34` ổn định `>= 15` chu kỳ, không CLAHE, `<= 3` người), và quay về `576×320` tức thì khi phòng trống (`empty_det_streak >= 2`), người đi ra xa (`min_h_ratio <= 0.25`), bật Auto-CLAHE hoặc đông người (`>= 4`).
+   - Hỗ trợ tắt bằng `--no-adaptive-scale` hoặc chỉ định model nhanh bằng `--fast-model`; hiển thị độ phân giải thực tế đang chạy trên `ai_res` & stdout (`scale=416x256` / `576x320`).
+2. **Reducto Motion-Gated MediaPipe + Dynamic `num_hands` + Smart Single-Pass HandPose cho Core 1 (`pipeline/semantic.py`):**
+   - **Motion Gate bất biến ego-motion:** cắt ROI thân trên theo bounding box đang track về `48×48` (tự trượt theo góc quay camera) để tính L1 diff; nếu cảnh đứng yên (`motion < 4.5`) và trong chu kỳ heartbeat `1.4s`, bỏ qua lượt Palm SSD (`45.3 ms` → **`0.76 ms`/tick**).
+   - **Dynamic `num_hands`:** ở `GROUP` mode hoặc khi không cần kiểm tra `TWO_PALMS`, giới hạn `max_hands = 1` và chỉ xét `palms[:1]`, dừng ngay khi gặp cử chỉ hợp lệ đầu tiên; vẫn giữ `max_hands = 2` ở `SPEAKER` mode đông người để giữ nguyên cử chỉ `TWO_PALMS`.
+   - **Smart HandPose 2nd-Pass & Zero-Copy 2× Stride:** chỉ chạy lượt HandPose rộng `scale=3.6` khi độ tin cậy ở vùng giáp ranh `[0.28, 0.60)` (bỏ lượt thừa `27.4 ms` trên false positive nền); dùng view `image_bgr[::2, ::2]` không copy khi resize khung `1280×720` về `192×192` cho Palm SSD; tự ưu tiên `XnnpackExecutionProvider` nếu bản ONNX Runtime hỗ trợ.
+3. **OC-SORT (`ORU` + `OCM`) cho Core 1 (`tracker/fasttracker_constant_gain.py`):**
+   - **ORU (Observation-Centric Re-Update):** khi track tái khớp sau `gap >= 2` bước mất dấu/che khuất, nội suy quỹ đạo ảo tuyến tính giữa `last_obs` và quan sát mới (`steps <= 8`) để cập nhật lại `ConstantGainKalmanFilter`, loại bỏ trôi vận tốc hậu che khuất trong khi vẫn giữ nguyên phanh chống trôi `coast` (`<= 20 px`).
+   - **OCM (Observation-Centric Momentum):** bổ sung chi phí lệch hướng vận tốc quan sát (`ocm_weight = 0.12`) trong vòng khớp Stage-1 (giữ nguyên ngưỡng IoU) để chống nhảy ID khi 2 người cắt chéo nhau; `shift_ego()` đồng bộ dịch cả `last_obs` và `obs_history`.
+4. **Smith Predictor Delay Extrapolation + Pseudo-Feedforward vận tốc cho Servo (`tracker/stabilizer_pid.py`, `pipeline/servo.py`, `pipeline/app.py`):**
+   - Ngoại suy bù trễ có giới hạn (`tau <= 65 ms`, kẹp `±24 px` ngang / `±14 px` dọc, deadband tốc độ `>= 25 px/s`) trên track chính đang live; giữ nguyên điểm `hub_anchor` thật khi vẽ HUD.
+   - Thêm feedforward vận tốc góc có kẹp trần (`kff = 0.25` Pan, `0.15` Tilt, giới hạn `±18°/s`) trong `AxisIBVSPID.step_ibvs()` **chỉ tác dụng khi trục đang `active`** (tuyệt đối không đánh thức servo trong deadband / `REST-QUIET` / `MANUAL`).
+5. **Nén MJPEG Zero-Alloc bằng `libjpeg-turbo` NEON SIMD cho Core 0 (`pipeline/stream.py`):**
+   - Bọc trực tiếp `/usr/lib/aarch64-linux-gnu/libturbojpeg.so.0` qua `ctypes` (`TJFLAG_FASTDCT | TJFLAG_NOREALLOC`, `TJSAMP_420`) với bộ đệm cấp phát trước cố định (0 lần malloc/frame), tự fallback về `cv2.imencode` nếu không có thư viện.
 
-## 2. Tối ưu Web Streaming 24 FPS mượt & chống khựng Wi-Fi (`ffaada2` + cấu hình Pi)
+---
 
-- Điều nhịp phase accumulator `_next_publish_t` + `stream_push_interval = min(0.015, 0.45 / stream_fps)` đưa `/stream.mjpg` từ `14.3 FPS` lên **`23.9–24.1 FPS`**.
-- Bật `TCP_NODELAY = 1`, `SO_SNDBUF = 65536` (`64 KB`), `settimeout(5.0)` trong `pipeline/stream.py`.
-- Tắt `Wi-Fi Power Save` trên Pi 5 (`iw dev wlan0 set power_save off` + `/etc/NetworkManager/conf.d/wifi-powersave-off.conf`).
+## 2. Kết quả kiểm chứng trên Raspberry Pi 5 (`FPS=56`, `model_occ_320x576`)
 
-## 3. Sửa lỗi trôi box ảo màu cam & giật camera ở tầm xa ~5m (`9abb700`)
+- **Kiểm tra cú pháp & Unit tests (`PYCOMPILE_OK`, `UNIT_OPT_ALL_OK`):**
+  - Anti-coast-drift: **`18.84 px`** (`<= 20.0 px`).
+  - OC-SORT ORU + `shift_ego`: hồi phục vận tốc `vx = 11.49 px/step` sau `gap = 4`; OCM giữ đúng 2 ID khi cắt chéo.
+  - Smith FF: giữ yên `REST-QUIET` trong deadband, tăng vận tốc bám chủ động (`17.53` vs `12.63 deg/s`).
+  - Reducto Motion Gate: bỏ qua `5/5` khung đứng yên (**`0.76 ms/tick`** so với `45.3 ms` Palm SSD), kích hoạt ngay khi có chuyển động ROI; `OSNet x0.25` trả vector `(512,)` chuẩn hóa L2.
+  - `libjpeg-turbo NEON`: nén 720p nhanh hơn OpenCV (`4.31 ms` vs `4.77 ms`, ~`10%`), giải mã lại hợp lệ.
+- **Đo live trên Pi 5 (so sánh với baseline `refactor/core-pipeline` `77bae54`: `pipeline_fps=55.9`, `ai_fps=28.4`, MJPEG `23.9 FPS`, `p95=78.0ms`, `max=125.0ms`):**
+  - **Run A (mặc định — AdaScale ON + đủ 5 tối ưu):**
+    - `pipeline_fps`: **`55.9–56.1 FPS`** (không tụt).
+    - `ai_fps`: **`48.4–49.5 FPS`** khi có người ở cự ly gần/trung (`scale=416x256`, tăng **+72%**) và tự chuyển mượt về `scale=576x320` đạt **`30.3–30.6 FPS`** khi phòng trống / xa.
+    - Wi-Fi `/stream.mjpg` (10s, `libjpeg-turbo NEON`): **`24.0 FPS`** (`241` frames), **`p95 = 63.0 ms`**, **`max = 79.0 ms`**, **`0` gaps `> 180 ms`**.
+    - API `/manual_ptz?cmd=status`, `/toggle_mode?mode=speaker` (OSNet lazy-load → `LOCKED`, `locked_id=1`) và `/toggle_mode?mode=group` hoạt động ổn định.
+  - **Run B (đối chứng cố định `576×320` qua `--no-adaptive-scale`, 12s):**
+    - `pipeline_fps`: **`56.0–56.1 FPS`**, `ai_fps`: **`29.4–30.0 FPS`** (không tụt, nhỉnh hơn baseline `28.4 FPS`), `temp = 58.4–59.5°C`.
+  - Dọn sạch sau khi dừng: `CLEAN_NO_PROCS`, `CLEAN_NO_SHM`, servo về idle êm (`89.4, 92.4`).
 
-- Lọc bỏ track đang `coast` (`trk[5] == True`) khỏi `live_group_tracks` trong `GROUP` mode (`pipeline/app.py`), hạ `new_track_thresh` về `0.40`.
-- Phanh vận tốc Kalman `*= 0.40` ở `time_since_update == 1` và đóng băng (`= 0`) từ `time_since_update >= 2` (`tracker/fasttracker_constant_gain.py`).
+---
 
-## 4. Kiến trúc tinh gọn được duy trì từ `refactor/core-pipeline` (`15eee20`)
-
-- **Ẩn hoàn toàn khung xương 21 điểm MediaPipe trên HUD** (`pipeline/stream.py`, `pipeline/semantic.py`) & sửa lỗi cache `"NONE"` giả trong `detect_hands()`.
-- **Re-ID thuần OSNet x0.25 (`886 KB`, ~`11.9–18.2 ms`/lần)**: giữ bỏ YuNet + SFace (`37.2 MB`) & Torso H-S Histogram.
-- **Auto-CLAHE (`0.047 ms` sáng / `2.530 ms` tối trên Core `[2, 3]`):** giữ nguyên; **bỏ Fovea/SAHI & fallback không dùng trên Pi 5** (`rpicam-vid`, OpenCV/Windows, `DetectorWorkerThread`), SharedMemory gọn `1.8 MB`.
-
-## 5. Quy mô từng file trên `refactor/core-pipeline` (`6,432` dòng)
+## 3. Quy mô từng file trên `refactor/pipeline-optimizations` (`6,877` dòng)
 
 | Nhóm | File | Số dòng |
 | :--- | :--- | :---: |
 | Entrypoint | `tracking.py` | `56` |
 | Entrypoint | `tracking.sh` | `59` |
 | Pipeline | `pipeline/__init__.py` | `50` |
-| Pipeline | `pipeline/app.py` | `813` |
+| Pipeline | `pipeline/app.py` | `904` |
 | Pipeline | `pipeline/camera.py` | `199` |
-| Pipeline | `pipeline/config.py` | `110` |
-| Pipeline | `pipeline/detector.py` | `418` |
-| Pipeline | `pipeline/semantic.py` | `1536` |
-| Pipeline | `pipeline/servo.py` | `489` |
-| Pipeline | `pipeline/stream.py` | `1009` |
+| Pipeline | `pipeline/config.py` | `112` |
+| Pipeline | `pipeline/detector.py` | `464` |
+| Pipeline | `pipeline/semantic.py` | `1634` |
+| Pipeline | `pipeline/servo.py` | `508` |
+| Pipeline | `pipeline/stream.py` | `1129` |
 | Pipeline | `pipeline/system.py` | `94` |
 | Tracker | `tracker/constant_gain_kf.py` | `204` |
-| Tracker | `tracker/fasttracker_constant_gain.py` | `1068` |
-| Tracker | `tracker/stabilizer_pid.py` | `327` |
-
-## 6. Kết quả kiểm chứng trên Raspberry Pi 5 (`1a2d9f1`, `model_occ_320x576`, `FPS=56`, `2400 MHz`)
-
-- **Kiểm tra cú pháp & ký hiệu:** `py_compile` đạt (`PYCOMPILE_OK`); `NO_STALE_SYMBOLS`.
-- **Unit test (`UNIT_MERGE_OK`):** OSNet `(512,)` `norm=1.0`, anti-coast-drift `18.85 px`, `set_speaker_standby()`, `step_to_angle()`, `MediaPipeHandRecognizer(..., light_idle=True)` đều đạt.
-- **Đo live 15s qua Wi-Fi + test API:**
-  - `/manual_ptz?cmd=status` (`ok=True, servo_enabled=True, TRACK`) & `/toggle_mode?mode=speaker` / `mode=group` hoạt động mượt: lazy-load OSNet x0.25 (`90.3 ms`), enroll ID 1 (`18.2 ms` → `reid_state=LOCKED`).
-  - MJPEG Wi-Fi: **`23.9 FPS`** (`289` frames/12s, `p95 = 78.0 ms`, `max = 125.0 ms`, `0` gaps `> 180 ms`).
-  - Hiệu năng lõi song song: **`pipeline_fps = 55.9`**, **`ai_fps = 28.4`**, `temp = 54.5°C`; dọn sạch `0` tiến trình con & `/dev/shm/psm_*` sau `./tracking.sh stop`.
+| Tracker | `tracker/fasttracker_constant_gain.py` | `1131` |
+| Tracker | `tracker/stabilizer_pid.py` | `333` |
