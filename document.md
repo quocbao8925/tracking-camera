@@ -1,223 +1,202 @@
-# Tài liệu Kỹ thuật: Nâng cấp & Tối ưu Hệ thống Tracking Camera trên Raspberry Pi 5
+# Tài liệu Kỹ thuật: Hệ thống Tracking Camera AI Tự Động trên Raspberry Pi 5
 
-Tài liệu này tổng hợp toàn bộ những nâng cấp về **phần cứng, kiến trúc phần mềm, mô hình AI, thuật toán tracking, điều khiển servo Pan-Tilt và tối ưu hệ thống** đã được thực hiện cho đồ án trên **Raspberry Pi 5 + Pi Camera Module 3 Wide + Waveshare PCA9685 Pan-Tilt HAT**.
+Tài liệu này tổng hợp toàn bộ kiến trúc và các tối ưu về **phần cứng, đa nhân GIL-free, mô hình AI (AdaScale), tầng ngữ nghĩa cử chỉ + Re-ID (MediaPipe + OSNet x0.25), thuật toán tracking (FastTracker-CG + OC-SORT), điều khiển servo Pan-Tilt (IBVS PID + Smith Feedforward), streaming Wi-Fi 24 FPS (`libjpeg-turbo` NEON) và tối ưu hệ thống** đã được triển khai và kiểm chứng trực tiếp trên **Raspberry Pi 5 + Pi Camera Module 3 Wide + Waveshare PCA9685 Pan-Tilt HAT** (nhánh `refactor/pipeline-optimizations`, commit `e39ed99`).
 
 ---
 
 ## 1. Tóm tắt cải thiện (Trước vs. Sau)
 
-| Hạng mục | Trước khi tối ưu | Sau khi nâng cấp |
-|---|---|---|
-| **Tốc độ xử lý (FPS)** | `18.9 FPS` (chạy tuần tự 1 luồng) | **`40.0 FPS`** mặc định (mở khóa tới **`60–90+ FPS`** ở FOV 80°) |
-| **Thời gian detect NCNN** | `~69.9 ms` / frame | **`~26.8–28.4 ms`** / frame (`model_occ_320x576`, FP16 SIMD) |
-| **Tác nhân bị nhận nhầm** | Bắt nhầm ghế, rèm cửa, trần nhà | **0 nhận nhầm đồ vật** (`P=0.8890` + cổng lọc track chặt) |
-| **Người ở xa (11m+) & bị che khuất** | Hay mất người khi lùi xa hoặc khuất bàn | Bám liên tục: **`78.9°` FOV + `576×320` + Proactive Fovea/SAHI 720p + ISP Sharpness** |
-| **Góc nhìn camera (FOV)** | Cố định `120°` (lệch phân bố dataset) | Mặc định **`80°` chuẩn** + nút chuyển **live `80° ↔ 120°`** trên Web |
-| **Chế độ bám khung hình** | Chỉ khóa cứng **1 người đầu tiên** | **Nối chấm vàng đầu nhiều người** về tâm nhóm cân bằng |
-| **Điều khiển Pan-Tilt (PID)** | Dễ giật/dao động, quá tải I2C | **2-DOF SIMC IBVS PID** + vùng êm kép + tăng tốc **`+20%`** |
-| **Tiếng kêu rè Servo Tilt** | Kêu rè liên tục khi nhìn ngang | **Im lặng 100% (`REST-QUIET`)** nhờ tự ngắt PWM `0 mA` |
-| **Tắt tiến trình (`stop`)** | Dừng đột ngột, camera nằm lệch | **Lướt mượt về vị trí idle (`90°, 90°`) trong `~2.5s`** rồi tắt |
-| **Zoom & Giao diện Web** | Không có điều khiển trực tiếp | Zoom số êm `1.00x–1.45x` + nút `Auto-Zoom`, `Boxes`, `FOV` |
-| **Nhiệt độ & Tiêu thụ điện** | `67–69°C` (ép xung 2.7 GHz, quạt kẹt) | **`42–50°C`** (`~8900 RPM`), DVFS giảm **>50% điện lúc nghỉ** |
-| **Cấu trúc mã nguồn** | 1 file đơn >1.700 dòng khó bảo trì | Tách thành gói module **`pipeline/`** + **`tracker/`** gọn nhẹ |
+| Hạng mục | Bản cũ ban đầu | Bản hiện tại (`refactor/pipeline-optimizations`) |
+| :--- | :--- | :--- |
+| **Tốc độ Pipeline (`pipeline_fps`)** | `18.9 FPS` (tuần tự 1 luồng) | **`55.9–56.1 FPS`** mặc định (tiến trình AI GIL-free + SharedMemory `1.8 MB`) |
+| **Tốc độ AI (`ai_fps`, Cores 2–3)** | `~14 FPS` (`~69.9 ms`/frame) | **`48.4–49.5 FPS`** (AdaScale `416×256` cự ly gần/trung) / **`29.4–30.6 FPS`** (`576×320` tầm xa/trống/CLAHE) |
+| **Đo lường FPS trên HUD/Web** | Gộp chung 1 số, lẫn nhiều chỉ số latency | Tách minh bạch **2 chỉ số trượt 2.0s**: **`pipeline_fps`** (Core 1) & **`ai_fps`** (Cores 2–3) |
+| **Nhận nhầm đồ vật & Box ảo 5m** | Bắt nhầm ghế/rèm; trôi box ảo cam khi mất dấu ở ~5m | **`0` nhận nhầm** (`P=0.8890`, `new_track_thresh=0.40`) + phanh/đóng băng `coast` (**độ trôi `<= 18.84 px`**) |
+| **Che khuất & Cắt chéo người** | Hay nhảy ID khi khuất bàn hoặc 2 người đi ngang nhau | **FastTracker-CG (Stage-2.5 Partial-Occlusion)** + **OC-SORT (ORU + OCM)** + **OSNet x0.25 Re-ID** |
+| **Cử chỉ tay & Khóa diễn giả** | Không có / bản thử nghiệm cũ nặng YuNet+SFace (`37.2 MB`) | **MediaPipe Gesture** (ẩn xương HUD, **Reducto Motion Gate `0.76 ms/tick`**, dynamic `num_hands`) + **OSNet x0.25** (`886 KB`, bỏ YuNet/SFace) |
+| **Góc nhìn camera (FOV)** | Cố định `120°` (méo rìa, lệch miền COCO) | Mặc định **`78.9°×49.7°` (`80°` Natural)** + đổi nóng **`80° ↔ 120°`** trực tiếp trên Web |
+| **Điều khiển Pan-Tilt (PID)** | Dễ giật/dao động; trễ pha khi đi nhanh | **SIMC IBVS PID 50 Hz** + **Smith Delay Extrapolation & Pseudo-Feedforward** + **Manual PTZ** trên Web |
+| **Tiếng kêu rè Servo Tilt & Tắt êm** | Kêu rè 50 Hz khi đứng ngang; tắt ngang bị lệch cam | **Im lặng 100% (`REST-QUIET`, `0 mA`)** + tự lướt mượt về idle **`(90.0°, 93.0°)`** khi `stop` |
+| **Web Stream Wi-Fi & Nén JPEG** | Khựng nhẹ mỗi 5–10s (`14.3 FPS`, `cv2.imencode`) | **`24.0 FPS`** (`p95 = 63.0 ms`, `max = 79.0 ms`, `0` gaps `> 180 ms`), **`libjpeg-turbo` NEON zero-alloc** (`4.31 ms`) + tắt Wi-Fi Power Save |
+| **Nhiệt độ & Điện năng** | `67–69°C` (ép xung 2.7 GHz) | **`50–59.5°C`** (tải 56 FPS), DVFS `1.5–2.4 GHz` giảm **>50% điện lúc nghỉ** |
+| **Cấu trúc mã nguồn & Model** | 1 file đơn >1.700 dòng + 6 model ONNX (`46 MB`) | Tách module `pipeline/` + `tracker/` (`6,877` dòng), tinh gọn chỉ còn **3 file ONNX (`8.6 MB`)** |
 
 ---
 
-## 2. Kiến trúc Đa nhân 4-Core & Cấu trúc Code
+## 2. Kiến trúc Đa nhân 4-Core GIL-Free & Cấu trúc Mã nguồn
 
-Thay vì để camera, YOLO, tracker và servo chờ nhau trên cùng 1 luồng, pipeline mới chia tải bất đối xứng lên đúng **4 nhân Cortex-A76** của Raspberry Pi 5 bằng `os.sched_setaffinity`:
+Thay vì để camera, YOLO, tracker, MediaPipe và servo tranh chấp Python GIL trên cùng một tiến trình, hệ thống tách tải bất đối xứng lên đúng **4 nhân ARM Cortex-A76** bằng `os.sched_setaffinity` và **tiến trình con `DetectorWorkerProcess` độc lập qua Triple-Buffered `SharedMemory` (`1.8 MB`)**:
 
 ```mermaid
 flowchart LR
-    C0["Core 0: Camera & Stream\nPicamera2 PiSP DMA (1280x720 + 568x320)\nAuto-Zoom 720p + MJPEG Web UI (:8080)"]
-    C1["Core 1: Điều phối & Servo\nCoordinator 40+ FPS (FastTracker + 1-Euro Filter)\nVòng điều khiển Servo 50 Hz (SIMC PID)"]
-    C23["Cores 2-3: AI Detector\nNCNN ARMv8.2 FP16 SIMD (~26.8-28.4 ms)\nAdaptive Skip (k=1..3) + Proactive 720p Fovea"]
+    C0["Core 0: Camera & Web\nPicamera2 PiSP DMA (1280x720 + 568x320)\nAuto-Zoom 720p + libjpeg-turbo NEON\nMJPEG 24 FPS + Manual PTZ UI (:8080)"]
+    C1["Core 1: Tracker, Semantic & Servo\nFastTracker-CG + OC-SORT (56 FPS)\nMediaPipe Reducto + OSNet x0.25 (1T)\nIBVS PID + Smith FF (50 Hz)"]
+    C23["Cores 2-3: AI Process (GIL-free)\nDetectorWorkerProcess (2T OpenMP)\nNCNN FP16 AdaScale 576x320 <-> 416x256\nAuto-CLAHE (0.05 ms sang / 2.5 ms toi)"]
 
     C0 -->|"LatestSlot (0-copy RGB)"| C1
-    C1 -->|"Submit ảnh lores / ROI"| C23
-    C23 -->|"Kết quả bất đồng bộ"| C1
-    C1 -->|"Khung hình + HUD"| C0
+    C1 -->|"Triple-Buf SharedMemory (1.8 MB)"| C23
+    C23 -->|"Ket qua bat dong bo (k=1)"| C1
+    C1 -->|"Khung hinh + HUD + Metrics"| C0
 ```
 
-### Cấu trúc thư mục `/home/pi/speaker_tracking/`
-- **`run_tracking.py`**: File khởi chạy CLI mỏng (~48 dòng), thiết lập affinity OpenMP (`2 3`) trước khi nạp thư viện C++ và gọi `pipeline.main()`.
+### Cấu trúc thư mục `/home/pi/speaker_tracking/` (`6,877` dòng)
+- **`tracking.py`** (`56` dòng): Entrypoint CLI mỏng gọi `pipeline.main()`.
+- **`tracking.sh`** (`59` dòng): Script khởi chạy nền/foreground (`./tracking.sh`, `fg`, `stop`, `status`), hỗ trợ `MODEL=... FPS=...`.
 - **`pipeline/`**:
-  - `system.py`: Gắn nhân CPU (`pin_current_thread`), đọc nhiệt độ, phân tích `metadata.yaml`, hộp thư đơn `LatestSlot` (luôn lấy frame mới nhất, không bao giờ tích tụ độ trễ).
-  - `config.py`: Tham số CLI và tự chọn model mặc định (`model_occ_320x576`).
-  - `camera.py`: Luồng `Picamera2` PiSP DMA hai luồng (hoặc dự phòng `rpicam-vid`), hỗ trợ đổi góc nhìn `80° ↔ 120°` trực tiếp không cần tắt chương trình.
-  - `detector.py`: Bao bọc NCNN FP16 (`YoloNcnnFast`), tự bật tăng sáng **CLAHE** khi phòng tối/ngược sáng (`lux < 8` hoặc `luma < 72`), và **720p Foveated ROI Crop**.
-  - `servo.py`: Driver I2C trực tiếp `Pca9685` + luồng `ServoThread` `50 Hz`, tự ngắt PWM khi nghỉ (`4096`) và tự quay về idle khi `stop`.
-  - `stream.py`: HTTP Server, giao diện web tương tác, zoom số chậm từ ảnh `1280×720` và vẽ HUD.
-  - `app.py`: Vòng lặp chính `main()` ghép nối toàn bộ các luồng.
-- **`tracker/`**: Bộ lọc Kalman hằng hệ số (`constant_gain_kf.py`), `SpeakerFastTracker` (`fasttracker_constant_gain.py`), mô hình chiếu camera & PID (`stabilizer_pid.py`).
-- **Tiện ích**: `start_tracking.sh` (khởi chạy/dừng gọn), `power_watch.py` (đo công suất Watt PMIC, Core V/A, nhiệt độ, RPM mỗi giây).
-
-*(Việc chia module không làm giảm FPS vì Python chỉ `import` một lần duy nhất lúc khởi động.)*
-
----
-
-## 3. Tối ưu Camera, Góc nhìn (FOV) & AI Detect
-
-### 3.1. Giải quyết lệch miền góc rộng (`120°` vs `80°`)
-- Ở chế độ full cảm biến (`2304×1296`), ống kính `imx708_wide` có góc nhìn chéo **`120°` (`102° × 67°`)** làm người ở xa bị thu nhỏ rất mạnh và biến dạng phối cảnh ở rìa khung hình, khác với phần lớn dữ liệu huấn luyện (COCO).
-- Chế độ mặc định mới **`--fov-mode natural`** dùng mode crop phần cứng **`1536×864`** của IMX708, cho góc nhìn tự nhiên **`78.9° ngang × 49.7° dọc`** (`~88°` chéo):
-  - Khớp với phân bố ống kính của tập huấn luyện, hết méo rìa, đẩy độ tự tin thực tế từ `0.55` lên **`0.84`** trên cùng một góc đặt máy.
-  - Tăng **`2.31×`** diện tích pixel quang học lên người ở xa (kết hợp với đầu vào model `576×320` tăng tổng cộng **`~7.5×`** so với `320×192 @ 120°` cũ) trong khi tầm bao quát Pan-Tilt (`25°–155°`) vẫn đạt **`208.9°`** toàn phòng.
-  - Vẫn giữ khả năng chuyển **live `FOV: 80 ↔ 120`** ngay trên giao diện Web (chú ý chế độ Wide `120°` bị giới hạn phần cứng cảm biến ở `56 FPS`).
-
-- **3.2. Chọn mô hình `model_occ_320x576` (`576×320`, `DetectOcc`) & PiSP Sharpness + Proactive 720p Fovea/SAHI**:
-  - Nâng cấp độ phân giải feed vào model lên **`576×320`** (`lores = 568×320`, kết hợp `Sharpness=1.5`, `AfRange=Normal`, `NoiseReductionMode=Minimal` ngay trên ISP phần cứng PiSP) giúp tăng nét đường viền người ở **11m+** mà không tốn thêm % CPU.
-  - **Proactive Fovea 720p & SAHI Scan (`pipeline/detector.py`)**: Chủ động cắt miếng `576×320` nét 1:1 từ luồng HD `1280×720` cho các track ở xa (`bh <= 25%` khung) lẫn quét định kỳ vùng chân trời trung tâm khi phòng trống để khởi tạo sớm người mới bước vào ở tầm 11–15m, giữ nguyên **~40 FPS**.
+  - `system.py` (`94`): Gắn nhân CPU (`pin_current_thread`), đọc nhiệt độ có cache 1 Hz, đọc `metadata.yaml`, hộp thư 1 ngăn `LatestSlot` (không hàng đợi, không tích tụ độ trễ).
+  - `config.py` (`112`): Tham số CLI, tự chọn `model_occ_320x576` và cấu hình AdaScale (`--no-adaptive-scale`, `--fast-model`).
+  - `camera.py` (`199`): Luồng `Picamera2` PiSP DMA hai luồng (`main 1280×720` + `lores 568×320`), đổi nóng góc nhìn `80° ↔ 120°`.
+  - `detector.py` (`464`): `YoloNcnnFast` (NCNN ARMv8.2 FP16 SIMD + Auto-CLAHE) và tiến trình con GIL-free `DetectorWorkerProcess` nạp sẵn cặp mạng **AdaScale** (`576×320 ↔ 416×256`).
+  - `semantic.py` (`1634`): `MediaPipeHandRecognizer` (Palm + HandPose ONNX, ẩn xương HUD, **Reducto Motion Gate**, dynamic `num_hands`, smart single-pass HandPose) và `OSNetReIDEngine` (lazy-load `osnet_x0_25_msmt17.onnx` khi lock diễn giả).
+  - `servo.py` (`508`): Driver I2C `Pca9685` + `ServoThread` 50 Hz, hỗ trợ **Smith Feedforward**, **Auto-Relax (`4096 Full-OFF`)**, **Manual PTZ** (step/jog/center) và tự lướt về idle `(90.0°, 93.0°)` khi dừng.
+  - `stream.py` (`1129`): HTTP Server (`TCP_NODELAY`, `SO_SNDBUF=64KB`), bộ nén zero-alloc **`_TurboJpegEncoder`** (`libturbojpeg.so.0` NEON), điều nhịp phase `_next_publish_t` `24 FPS`, Auto-Zoom 720p, bảng Manual PTZ & chuyển Mode.
+  - `app.py` (`904`): Vòng điều phối chính 56 FPS trên Core 1, điều khiển hysteresis AdaScale, Smith delay extrapolation, crossover latch cho Re-ID và đồng bộ 2 chỉ số trượt `pipeline_fps` / `ai_fps`.
+- **`tracker/`**:
+  - `constant_gain_kf.py` (`204`): Bộ lọc Kalman hằng hệ số (bỏ nghịch đảo ma trận `8×8`, truncation-safe khi bị che nửa dưới).
+  - `fasttracker_constant_gain.py` (`1131`): `SpeakerFastTracker` + phanh chống trôi `coast` + **OC-SORT (`ORU` + `OCM`)** + Partial-Occlusion Stage-2.5 + Multi-Person Hub (`75% Chebyshev + 25% Centroid`).
+  - `stabilizer_pid.py` (`333`): `PinholeCameraModel`, `OneEuroFilter`, `ServoPoseHistory`, `AxisIBVSPID` (hỗ trợ `kff` feedforward và `step_to_angle`).
+- **`models_semantic/` (`8.6 MB` — 3 file ONNX)**:
+  - `palm_detection_mediapipe_2023feb.onnx` (`3.8 MB`)
+  - `handpose_estimation_mediapipe_2023feb.onnx` (`4.0 MB`)
+  - `osnet_x0_25_msmt17.onnx` (`886 KB`)
 
 ---
 
-## 4. Thuật toán Tracking & Khung hình Nhóm (Multi-Person Hub)
+## 3. Camera PiSP Dual-Stream, AdaScale Dual-Resolution & Auto-CLAHE
 
-1. **Bù chuyển động camera (`ServoPoseHistory`)**: Ghi nhận lịch sử góc quay servo kèm hằng số trễ động cơ `tau_servo = 0.09s`. Mỗi frame đều dịch chuyển ngược trạng thái Kalman trước khi khớp (`compensate_ego_motion`), giúp track không bị mất dấu khi camera quay nhanh.
-2. **`SpeakerFastTracker` + `ConstantGainKalmanFilter`**:
-   - Dùng ma trận độ lợi Kalman tính sẵn theo từng nấc chiều cao box (bỏ phép nghịch đảo ma trận `8×8` mỗi frame).
-   - **Cổng lọc 2 lớp chống nhận nhầm**: Chỉ cho phép tạo track mới với detection tin cậy cao (`det_thresh >= 0.35`, `new_track_thresh >= 0.40`, xác nhận liên tiếp `min_hits = 3`), nên đồ vật nhiễu không thể tự sinh ID.
-   - **Stage-2 & Stage-2.5 Partial-Occlusion (`_associate_partial_occlusion`)**: Dành riêng cho **track người thật đã xác nhận**, cho phép khớp xuống ngưỡng thấp (`0.18`) và khớp theo tỷ lệ vùng đầu-vai phía trên (`containment >= 0.65` hoặc `upper_iou >= 0.36`). Khi một người bước ra sau bàn hoặc bục giảng (chiều cao box đột ngột thu ngắn còn 1/3), thuật toán **giữ nguyên ID** và chặn xung vận tốc giả trục dọc trong Kalman Filter để khung xanh không bị nhảy lên trần nhà.
-3. **Nối chấm vàng phần đầu & Tâm khung nhóm (`--framing-mode group`)**:
-   - `merge_same_person_boxes`: Gộp các box lồng nhau của cùng 1 người (tránh 1 người ra 2 chấm vàng).
-   - `adaptive_head_anchor`: Đặt chấm vàng (tâm box đỏ) vào vùng mắt/đầu (`0.15–0.19` chiều cao box từ trên xuống) ngay cả khi người dang tay rộng.
-   - `compute_group_hub_target`: Nối toàn bộ các chấm vàng về điểm tâm chung theo tổ hợp **75% Chebyshev Span Midpoint** (cân bằng lề trái/phải để lọt tối đa số người vào khung) + **25% Weighted Centroid**, kết hợp trọng số `group_weight` tăng/giảm liên tục giúp camera chuyển khung êm khi có người bước vào hoặc rời khung hình.
+### 3.1. Giải quyết lệch miền góc rộng (`80°` Natural vs `120°` Wide)
+- Chế độ mặc định **`--fov-mode natural`** dùng crop phần cứng **`1536×864`** ngay trên cảm biến IMX708 cho góc nhìn **`78.9° ngang × 49.7° dọc`** (`~88°` chéo):
+  - Khớp phân bố ống kính của tập huấn luyện, hết méo rìa, đẩy độ tự tin thực tế từ `0.55 → 0.84`.
+  - Tăng **`2.31×`** diện tích pixel quang học ở tầm xa; kết hợp khớp Pan (`25°–155°`) vẫn bao quát **`208.9°`** toàn phòng.
+  - PiSP (Backend phần cứng trên BCM2712) xuất song song **`main 1280×720`** và **`lores 568×320`** trực tiếp vào RAM (0% CPU resize), bật `Sharpness=1.5`, `NoiseReductionMode=Minimal`.
+  - Hỗ trợ chuyển nóng **`FOV: 80 ↔ 120`** trên Web UI (ở `56 FPS` tương thích cả hai chế độ).
 
----
-
-## 5. Điều khiển Servo Pan-Tilt, Chống Rè & Idle Shutdown
-
-1. **Chuỗi xử lý tín hiệu**: Chiếu tọa độ pixel qua mô hình `PinholeCameraModel` chính xác bằng hàm `atan2` → lọc nhiễu & ước lượng đạo hàm bằng **1€ Filter** (Casiez et al., CHI 2012) → đưa vào bộ điều khiển **SIMC Delay-Safe Closed-Loop IBVS PID** ($K_p \cdot L < 1/e$, loại bỏ hoàn toàn hiện tượng rung lắc khi cộng góc vòng hở).
-2. **Hồ sơ PID & Tăng tốc +20%**:
-   - Kết hợp **Dual-Zone Comfort Hysteresis** (ngưỡng đánh thức `4.8°`, ngưỡng dừng `1.3°`, hạn chế servo nhúc nhích liên tục) và bộ giới hạn gia tốc hình chữ S (**S-Curve**).
-   - Đã tinh chỉnh tăng tốc độ tracking ~20%: `Kp = 2.30`, `Ki = 0.17`, `Kd = 0.07`, `servo_max_rate = 82.0 deg/s`, `servo_max_accel = 210.0 deg/s²` (hỗ trợ người di chuyển nhanh `> 4–6 m/s`).
-3. **Khắc phục triệt để tiếng kêu rè Servo Tilt (`REST-QUIET`)**:
-   - Khi gá camera nhìn ngang, lực căng cáp CSI và trọng tâm kéo trục Tilt lệch nhẹ `~0.6°–1.0°` — vượt vùng chết biến trở servo (`±0.4°`) nhưng chưa thắng nổi ma sát nghỉ hộp số `180:1`, gây kẹt rung 50 Hz.
-   - Giải pháp: Bật mặc định chế độ tự ngắt PWM độc lập từng trục (`--relax-on-rest`, `--relax-after 0.35s`). Sau khi trục dừng `0.35s`, PCA9685 ghi bit `LEDn_FULL_OFF (4096)` để ngắt dòng cuộn dây về `0 mA` (hộp số tự hãm giữ nguyên góc cam, im lặng 100%, thậm chí trục Tilt vẫn im trong khi Pan đang quay ngang).
-4. **Về vị trí idle êm khi tắt (`./start_tracking.sh stop`)**:
-   - Khi nhận lệnh dừng, `ServoThread._return_to_idle_smoothly()` điều khiển cả 2 trục lướt mượt về tâm (`pan=90.0°`, `tilt=90.0°`, tốc độ tối đa `32 deg/s`) trong **`~2.2–2.5 giây`**, dừng ổn định rồi mới ghi `4096 Full-OFF` và thoát tiến trình.
+### 3.2. AdaScale Dual-Resolution (`576×320 ↔ 416×256`) trên Cores 2–3
+*(Cảm hứng từ Chin et al., SysML/MLSys 2019 — "AdaScale: Towards Real-time Video Object Detection Using Adaptive Scaling")*
+- **Vấn đề:** Chạy cố định `model_occ_320x576` (`576×320`, `184,320 px`, `3,600` ô lưới) ở mọi cự ly giới hạn `ai_fps` quanh `~28–30 FPS`, dù khi diễn giả đứng ở cự ly gần/trung (`1.5–3.5 m`) độ phân giải thấp hơn đã đủ sắc nét.
+- **Giải pháp đã triển khai:**
+  - `DetectorWorkerProcess` nạp sẵn đồng thời **`model_occ_320x576`** (`26.63 ms` thuần) và **`model_occ_256x416`** (`15.15 ms` thuần, giảm `42.2%` số pixel & ô lưới xuống `2,080`), tổng chỉ `~4.4 MB` trọng số → **chuyển đổi `0 ms`, không khựng hình**.
+  - **Bộ điều khiển Hysteresis (`pipeline/app.py`):**
+    - Chuyển sang **`416×256`** (`ai_fps ≈ 48.4–49.5 FPS`, tăng **+72%**) khi có người (`1..3` người), người nhỏ nhất cao **`>= 34%`** khung hình liên tục `>= 15` nhịp detect và cảnh đủ sáng (`CLAHE = False`).
+    - Quay ngay về **`576×320`** (`ai_fps ≈ 29.4–30.6 FPS`) khi mất người (`>= 2` nhịp trống), có người lùi ra xa (**`<= 25%`** chiều cao khung, `~4–6 m`), cảnh tối/ngược sáng (`CLAHE = True`) hoặc đông người (`>= 4`).
+- **Auto-CLAHE (`pipeline/detector.py`):** Giữ nguyên cơ chế tăng cường tương phản kênh Y (YCrCb) khi tối/ngược sáng (`lux < 8`, `mean_luma < 72` hoặc tương phản gắt) — tốn chỉ `0.047 ms` lúc sáng và `2.530 ms` lúc tối trên Cores 2–3.
+- **Tinh gọn — loại bỏ Fovea/SAHI & Windows fallback:** Bỏ hẳn Fovea/SAHI (từng gây phức tạp, chiếm `8.3 MB` SharedMemory và dễ nghẽn băng thông khi quay), thu gọn SharedMemory còn **`1.8 MB`**.
 
 ---
 
-## 6. Giao diện Web UI & Zoom số (`http://192.168.137.10:8080/`)
+## 4. Tầng Ngữ nghĩa trên Core 1: MediaPipe Gesture & OSNet x0.25 Re-ID (`pipeline/semantic.py`)
 
-- **3 nút điều khiển trực tiếp** không làm gián đoạn tracking:
-  - `Auto-Zoom: ON/OFF` (`/toggle_zoom`): Cắt zoom số không mất nét từ luồng HD `1280×720` lên đầu ra `640×360` (`1.00x – 1.45x`), tốc độ phóng cực chậm và mượt (`0.07x/s` khi zoom vào, `0.14x/s` khi mở rộng), có vùng trễ `0.08x` chống nhịp thở.
-  - `Boxes: SHOW/HIDE` (`/toggle_boxes`): Ẩn/hiện toàn bộ khung, chấm vàng, đường nối và thanh HUD.
-  - `FOV: 80 (Natural) / 120 (Wide)` (`/toggle_fov`): Chuyển nóng góc nhìn cảm biến ngay trên web và tự tính lại hình học PID.
-- Endpoint bổ sung: `/metrics.json` (telemetry JSON), `/snapshot.jpg` (ảnh tĩnh tức thời), `/stream.mjpg` (luồng video MJPEG).
+### 4.1. Cử chỉ tay MediaPipe & Tối ưu Core 1 (Reducto + Dynamic `num_hands`)
+- **3 cử chỉ hỗ trợ:**
+  - **`OPEN_PALM` (5 ngón xòe thẳng đứng, giữ `3.0s`):** khóa mục tiêu (`GROUP → SPEAKER` + enroll OSNet) hoặc mở khóa về `GROUP`. Bộ lọc góc 5 ngón chặt (`palm_sz_2d >= 26`, góc duỗi `>= 145°/135°`, ngón cái `>= 138°`, độ xòe `>= 48°`) chặn triệt để nhận nhầm trên áo/mặt/tay gõ phím.
+  - **`TWO_PALMS` (giơ 2 tay trong `SPEAKER` mode đông người):** mở khóa nhanh về `GROUP`.
+  - **`PEACE_SIGN` (2 ngón V, giữ `2.0s`):** chụp ảnh bất đồng bộ lưu `_hud.jpg` + `_raw.jpg` + `.json` vào `captures/`.
+- **Ẩn khung xương 21 điểm trên HUD:** Loại bỏ hoàn toàn vẽ xương tay ngẫu nhiên trên màn hình stream và sửa lỗi cache `"NONE"` giả trong `detect_hands()`.
+- **4 tối ưu tốc độ trên Core 1 (không làm tụt `pipeline_fps` và sửa nhận tay yếu ở `SPEAKER` mode):**
+  1. **Reducto Motion Gate bất biến ego-motion** *(Li et al., SIGCOMM 2020)*: Cắt patch `48×48` kênh xanh lá của vùng thân trên **bám theo bbox đang track** (tự khử chuyển động pan/tilt của camera) để tính L1 diff. Khi đứng yên (`motion < 4.5`) trong chu kỳ heartbeat `1.4s`, bỏ qua lượt Palm SSD (`45.3 ms` → **`0.76 ms/tick`**, giảm ~`60×` tải lúc rảnh); kích hoạt tức thì ngay khi có cử động tay hoặc đang giữ đếm giây.
+  2. **Dynamic `num_hands` & Smart Single-Pass HandPose** *(Zhang et al., CVPRW 2020)*: Giới hạn `max_hands = 1` và `palms[:1]` ở `GROUP` mode / đơn người (chỉ mở `2` ở `SPEAKER` mode đông người cho `TWO_PALMS`). Trong `estimate_hand()`, chỉ chạy lượt HandPose rộng `scale=3.6` ở vùng giáp ranh `[0.28, 0.60)`, bỏ lượt thừa `27.4 ms` trên false positive nền.
+  3. **Zero-Copy 2× Stride cho Palm SSD:** Khi quét khung `1280×720`, dùng view `image_bgr[::2, ::2]` (`640×360`) trước khi resize về `192×192`, giữ nguyên `1280×720` cho crop `224×224` của HandPose và OSNet.
+  4. **Cân bằng `SPEAKER` mode:** Bật `light_idle = not hand_active` cho cả `SPEAKER`, tạm hoãn OSNet audit định kỳ khi đang giữ tay (`defer_periodic`), và nới `gap` giữ nhịp lên `0.45s`.
 
----
-
-## 7. Tối ưu Hệ thống, Nhiệt độ, Điện năng & Mạng trên Pi 5
-
-1. **Đường cong quạt liên tục & Khắc phục cấn HAT**:
-   - Thêm cấu hình quạt chủ động vào `/boot/firmware/config.txt` (`dtparam=cooling_fan=on`, khởi động quạt từ `25°C`, đạt 100% PWM từ `42°C`) cùng systemd service `rpi5-fan-continuous.service`.
-   - Khi gắn Pan-Tilt HAT đủ khoảng hở không làm cấn cánh quạt, tốc độ quạt đạt **`~8.700–9.000 RPM`**.
-2. **Giảm nhiệt & dòng điện bằng DVFS cân bằng (`/boot/firmware/config.txt`)**:
-   - Gỡ bỏ ép xung khóa cứng trước đó (`arm_freq=2700`, `force_turbo=1`, `over_voltage_delta=50000` giữ `0.954V` 24/7) về DVFS động chuẩn Pi 5 (`arm_freq_min=1500`, `arm_freq=2400`, bản sao lưu tại `/boot/firmware/config.txt.bak_overclock`).
-   - Kết quả đo thực tế: điện áp lõi khi nghỉ hạ từ `0.954V → 0.785V` (giảm **>50%** công suất lõi lúc nghỉ), khi tải 40 FPS giữ `0.865V`, nhiệt độ ổn định **`42–50°C`** (giảm mạnh so với mức `67–69°C` trước kia).
-3. **Định tuyến mạng song song (`eth0` + `wlan0`) & Dọn dẹp**:
-   - Sửa `Wired connection 1` (`eth0` nối laptop `192.168.137.10`) sang `ipv4.never-default yes` để Wi-Fi `wlan0` (`192.168.1.5`) đảm nhận đường ra Internet (GitHub/APT) trong khi `eth0` vẫn giữ kết nối LAN độ trễ thấp với laptop.
-   - Đã tạo `.gitignore` loại bỏ file log, cache và các model cũ thử nghiệm; dọn dẹp các file test cũ trước `01/09/2026`.
-
----
-
-## 8. Giải thích chuyên sâu 4 Cơ chế Cốt lõi (Proactive Fovea + SAHI, Partial-Occlusion, Auto-Relax, Shutdown Idle)
-
-### 8.1. Proactive Fovea + SAHI Scan (`pipeline/detector.py`, tùy chọn qua `--enable-fovea`)
-> **Lưu ý hiệu năng & Kết quả thực nghiệm khi servo quay**:
-> - **Nguyên nhân tụt FPS (`~29–34 FPS`)**: Model mặc định `model_occ_320x576` mất khoảng `29.5–31.8 ms/lần` suy luận (vượt chu kỳ khung hình `25 ms` của `40 FPS`). Khi bật Proactive Fovea + ép `eff_k = 1` (chạy detector ở mọi khung hình khi servo quay nhanh `fast_motion`, cứu track rớt, hoặc quét phòng trống), hai nhân CPU `{2, 3}` và băng thông RAM bị bão hòa liên tục khiến FPS thực tế tụt xuống **`~29–34 FPS`** (nhất là lúc servo đang xoay) và nhiệt độ tăng lên `~60–61.7°C`.
-> - **Cách khắc phục (đã áp dụng mặc định)**:
->   1. `pipeline/config.py`: đặt mặc định **`enable_fovea=False`** (tắt Proactive Fovea & SAHI Horizon Scan; chỉ bật lại khi cần qua `EXTRA_ARGS="--enable-fovea" ./start_tracking.sh`).
->   2. `pipeline/app.py`: giới hạn **`min_k = 2` khi `det_ms_ema > 22.0 ms`** (`~20` lượt detect/giây, mỗi lượt có ngân sách `~50 ms` cho inference `~30 ms`; các khung hình xen kẽ được nội suy mượt bằng Kalman có bù chuyển động servo).
-> - **Kết quả đo thực tế trên Pi 5 (`PID 34192`) khi servo đang quay & bám 2 người (`TRACK` / `REST`)**: giữ ổn định **`37.9 – 40.9 FPS` (`avg_fps = 39.5`)**, `fovea_recoveries = 0`, `effective_k = 2`, đồng thời vẫn bắt được người ngồi xa bị che khuất nhờ `model_occ_320x576`.
-> - **Tùy chọn nếu muốn `min_k = 1` khi quay nhanh**: dùng model nhẹ hơn `MODEL=model_occ_256x416 ./start_tracking.sh` (`det_ms ≈ 15.5 ms < 25 ms`).
-**Bài toán**: Ở khoảng cách **11m**, một người cao `1.70m` chiếm `120 × 42 px` trên luồng HD `1280×720`, nhưng khi thu xuống luồng toàn cảnh `568×320` cho detector thì chỉ còn `54 × 20 px`. Nếu chỉ đợi mất người rồi mới phóng to thì tracker đã kịp rớt hoặc rất khó khởi tạo ID mới.
-
-**Cách hoạt động 3 tầng ưu tiên trong `select_fovea_target()` & `DetectorWorkerThread`**:
-1. **Ưu tiên 1 — Khôi phục khẩn cấp (Urgent Reactive)**: Nếu một track đã xác nhận (`hits >= 3` hoặc `hits >= 5` vừa mất dấu `1..6` chu kỳ) là người ở xa (`bh <= 32%` chiều cao khung) hoặc bị che nửa người (`bh / bw <= 1.45`), pipeline lập tức ép `eff_k = 1` và cắt ngay vùng `576×320` nét **1:1 từ ảnh HD `1280×720`** quanh vị trí dự đoán của Kalman để bắt lại ngay lập tức.
-2. **Ưu tiên 2 — Chủ động bám nét 1:1 (Proactive Fovea Lock)**: Ngay cả khi người ở xa (`bh <= 25%` khung, tầm `7.5–15m`) **chưa bị mất dấu**, hệ thống vẫn xen kẽ (`fovea_cooldown = 3`) cắt miếng `576×320` nguyên bản từ `1280×720` xoay quanh track ở xa nhất. Người ở `11m` hiện vào model ở đúng kích thước `120 × 42 px` (tương đương đứng cách `3.5m`!), giữ vững confidence `~0.76+`.
-3. **Ưu tiên 3 — Quét chân trời tầm xa (SAHI Center-Horizon Scan)**: Khi trong phòng chưa có track nào (`empty_scan`), cứ mỗi 3 nhịp detect, worker sẽ quét 1 miếng `576×320` 1:1 ở giữa tầm nhìn ngang (`cx = 0.5*W, cy = 0.48*H`) để phát hiện và khởi tạo ID ngay cho người mới bước vào từ `11–15m` mà không bị cổng chống nhiễu (`det_thresh=0.35`, `new_track_thresh=0.40`, `min_hits=3`) làm báo nhầm đồ vật.
-- **Giữ người gần xung quanh**: Trong các lượt chạy Fovea crop, những detection nằm **bên ngoài** vùng cắt (`outside`) từ frame toàn cảnh trước đó được giữ lại ghép chung để người đứng gần không bị gián đoạn track.
+### 4.2. Re-ID thuần OSNet x0.25 (Đã gỡ bỏ hoàn toàn YuNet & SFace)
+- **Chỉ dùng `osnet_x0_25_msmt17.onnx` (`886 KB`, vector đặc trưng toàn thân `512-D` chuẩn hóa L2):**
+  - Lazy-load chỉ khi vào `SPEAKER` lock (~`90.3 ms` một lần duy nhất), mỗi lần trích đặc trưng chỉ tốn **`~11.9–18.2 ms`**.
+  - Phối hợp với `_step_reid_crossover_latch` trong `app.py` để tự kiểm tra sau mỗi pha 2 người áp sát/tách ra (`AUDIT`), từ chối kẻ mạo danh (`IMPOSTOR -> SEARCHING-REID`) và khóa lại đúng diễn giả khi xuất hiện lại.
+- **Lý do đã xóa hoàn toàn YuNet (`228 KB`), SFace (`37 MB`) và Torso H-S Histogram (cả code lẫn file `.onnx` trên Pi):**
+  - Ở cự ly `4–8 m` hoặc khi diễn giả quay lưng viết bảng/nhìn slide, khuôn mặt quá nhỏ nên YuNet không phát hiện được → hệ thống vẫn phải rơi về OSNet.
+  - `SFace` nặng **`37 MB`** (gấp ~`42×` `OSNet x0.25`), làm nghẽn luồng `semantic-worker` trên Core 1. Gỡ bỏ giúp giải phóng **`37.2 MB`**, `models_semantic/` chỉ còn **3 file ONNX (`8.6 MB`)** và giữ kiến trúc cô đọng.
 
 ---
 
-### 8.2. Partial-Occlusion — Bám người bị che khuất một phần (`tracker/fasttracker_constant_gain.py` & `constant_gain_kf.py`)
-**Bài toán**: Khi người đang đứng toàn thân (`h = 420 px`) bước ra sau bàn, bục giảng hoặc ghế cao, box detect bị cụt chỉ còn đầu và vai (`h = 130 px`, giảm ~70% chiều cao). Với ByteTrack thông thường:
-- IoU giữa box cũ và box mới tụt xuống `< 0.28`, làm rớt match và sinh **Track ID mới** liên tục.
-- Kalman Filter hiểu nhầm đáy box vừa nhảy từ chân lên cổ là vật thể "đang bay lên trần nhà", tạo vận tốc ảo `vy` và `vh` làm khung track vọt lên sai lệch.
+## 5. Tracking, Chống Trôi Tầm Xa, OC-SORT & Khung Hình Nhóm (`tracker/fasttracker_constant_gain.py`)
 
-**Giải pháp kết hợp 2 tầng (chỉ áp dụng cho track người thật đã xác nhận -> 0% sinh nhiễu mới)**:
-1. **Stage-2 & Stage-2.5 `_associate_partial_occlusion()`**: Nếu vòng IoU chuẩn (`0.40` và `0.32` xuống ngưỡng thấp `0.18`) chưa khớp được, hệ thống so khớp đối xứng cho `confirmed_unmatched` theo trục ngang thẳng hàng (`|dcx - tcx| <= 0.42 * max_w`) và đỉnh đầu không lệch:
-   - *Vào che khuất* (`0.22*th <= dh <= 0.82*th`): tính độ bao phủ `contain_det = inter / area_det >= 0.65` hoặc `upper_iou >= 0.36` với vùng nửa trên track cũ.
-   - *Bước ra khỏi che khuất* (`1.22*th <= dh <= 4.60*th`): tính `contain_trk = inter / area_trk >= 0.65`.
-2. **Truncation-Safe `ConstantGainKalmanFilter.update()`**: Khi phát hiện chiều cao `h` biến động đột ngột `> 22%` trong khi cạnh đầu phía trên (`cy - 0.5*h`) giữ nguyên vị trí, Kalman tự động bám nhanh (`kp >= 0.80`) sang kích thước mới nhưng **triệt tiêu vận tốc scale (`vw = vh = 0`, giảm `vy` 50%)** — nhờ vậy khung track co/giãn khít đầu người ngay lập tức, không bao giờ văng lên trần nhà.
-
----
-
-### 8.3. Auto-Relax — Tự ngắt PWM để triệt tiêu tiếng kêu rè servo (`pipeline/servo.py`)
-**Nguyên nhân vật lý**: Khi camera nhìn ngang song song mặt đất, **lực căng của cáp dẹt CSI + trọng tâm cụm camera** kéo lệch trục Tilt khoảng `~0.6°–1.0°`. Độ lệch này vừa vượt vùng chết biến trở bên trong servo (`±0.4°`), khiến mạch cầu H bơm xung 50 Hz liên tục để kéo lại; nhưng lực lệch nhỏ lại yếu hơn ma sát nghỉ (`stiction`) của hộp số `~180:1`, làm motor kẹt cứng và **kêu rè 50 Hz** liên tục (chạm nhẹ tay vào lưng cam vượt ma sát nghỉ thì im ngay).
-
-**Cơ chế Auto-Relax độc lập từng trục trong `ServoThread`**:
-- Mỗi trục Pan (`ch0`) và Tilt (`ch1`) có bộ đếm thời gian đứng yên độc lập (`settled_since[idx]`).
-- Khi một trục đã hội tụ vào vùng êm và không còn lệnh di chuyển liên tục trong **`--relax-after 0.35` giây** (bật mặc định với `--relax-on-rest`), PCA9685 ghi bit **`LEDn_FULL_OFF (4096)`** riêng lên kênh đó:
-  - Ngắt hẳn xung PWM `50 Hz` → dòng giữ cuộn dây giảm về **`0 mA`**, motor im lặng tuyệt đối (**`REST-QUIET`** / **`HOLD-QUIET`**) và hộp số `180:1` tự khóa cứng góc nhìn bằng ma sát tĩnh mà không bị tụt cam.
-  - Đặc biệt: nhờ tách riêng từng trục, khi chỉ cần quay ngang (Pan quay), trục **Tilt vẫn giữ trạng thái ngắt PWM im lặng hoàn toàn**.
-  - Ngay khi người di chuyển vượt ngưỡng `deadband`, vòng tracking 40 FPS lập tức cấp xung lại mượt mà từ chính góc hiện tại.
+1. **Kinematic Camera Motion Compensation (`ServoPoseHistory`):** Ghi lịch sử góc quay servo với trễ cơ khí `tau_servo = 0.09s`, dịch ngược toàn bộ trạng thái Kalman (`compensate_ego_motion`) và độ lệch giữa thời điểm chụp với thời điểm AI xong (`lag_dx, lag_dy`) tốn `< 0.01 ms`.
+2. **Cổng lọc 2 lớp & Partial-Occlusion Stage-2.5 (`_associate_partial_occlusion`):**
+   - Khởi tạo ID chặt (`det_thresh=0.35`, `new_track_thresh=0.40`, `min_hits=3` ở `GROUP`), duy trì xuống `0.18`.
+   - Khớp đối xứng vùng đầu-vai (`contain >= 0.65` hoặc `upper_iou >= 0.36`) kết hợp **Truncation-Safe `ConstantGainKalmanFilter`** (triệt tiêu `vw = vh = 0`, giảm `vy` 50% khi chiều cao đổi đột ngột `> 22%` nhưng đỉnh đầu đứng yên) để giữ nguyên ID khi diễn giả đi sau bàn/bục.
+3. **Chống trôi box ảo màu cam ở tầm xa ~5m:**
+   - Lọc bỏ các track đang `coast` (`trk[5] == True`) khỏi danh sách tính tâm `live_group_tracks` ở `GROUP` mode.
+   - Phanh vận tốc Kalman `*= 0.40` ở `time_since_update == 1` và **đóng băng hoàn toàn (`= 0`)** từ `time_since_update >= 2` (kết hợp `predict()` khóa vận tốc từ `>= 1`) → giữ độ trôi tối đa **`18.84 px`** (`<= 20 px`), hết hiện tượng box ảo màu cam kéo giật camera.
+4. **OC-SORT (`ORU` + `OCM`, `< 0.05 ms`)** *(Cao et al., CVPR 2023)*:
+   - **OCM (Observation-Centric Momentum):** Lưu 4 quan sát thật gần nhất (`obs_history`, có dịch ego-motion đồng bộ trong `shift_ego()`). Ở vòng ghép Stage-1 (`iou_threshold = 0.40`), trừ thêm phạt lệch hướng di chuyển `ocm_weight = 0.12` để phá thế hòa IoU và **chặn tráo ID ngay tại frame 2 người đi ngược chiều cắt chéo nhau** trước khi cần OSNet can thiệp.
+   - **ORU (Observation-Centric Re-Update):** Khi track tái khớp sau `gap >= 2` nhịp `coast`/che khuất, nội suy quỹ đạo ảo (`steps <= 8`) giữa `last_obs` và quan sát mới `z_new` trước khi gọi `kf.update(z_new)` → **khôi phục ngay vận tốc thật** mà không ảnh hưởng cơ chế đóng băng `coast = 0`.
+5. **Khung hình Nhóm (`--framing-mode group`):** `merge_same_person_boxes` → `adaptive_head_anchor` (neo chấm vàng vùng mắt/đầu `0.15–0.19 × h`) → `compute_group_hub_target` (**75% Chebyshev Span Midpoint + 25% Weighted Centroid** với trọng số `group_weight` tăng/giảm mượt).
 
 ---
 
-### 8.4. Shutdown Idle — Tự lướt êm về tâm trước khi tắt (`pipeline/servo.py`, `app.py`, `start_tracking.sh`)
-**Cơ chế phối hợp 3 lớp khi chạy `./start_tracking.sh stop` (hoặc `Ctrl+C`)**:
-1. `start_tracking.sh stop` kiểm tra tiến trình đang chạy, gửi tín hiệu dừng mềm **`SIGINT`** và chờ tối đa **10 giây** (vòng lặp kiểm tra mỗi `0.5s`) thay vì ép tắt bằng `SIGKILL`.
-2. `pipeline/app.py` gọi `stop.set()` để đóng camera/detector/web, đồng thời chờ **`servo.join(timeout=8.0)`**.
-3. Trong `ServoThread.run()`, trước khi vào khối `finally` ngắt `4096 Full-OFF`, hàm `_return_to_idle_smoothly()` chạy một vòng lặp **`50 Hz` dùng `time.sleep()`** (với `step_to_angle`: tốc độ tối đa **`32 deg/s`**, hệ số hạ cánh **`2.4 s⁻¹`** kèm ramp gia tốc S-Curve) để đưa cả Pan và Tilt về `(pan_center=90.0°, tilt_center=90.0°)` trong **`~2.2–2.5 giây`** (nếu lệch sẵn `<= 0.8°` thì bỏ qua tức thì), nghỉ ổn định `0.15s`, rồi mới cắt `4096 Full-OFF` và kết thúc process an toàn.
+## 6. Điều khiển Servo Pan-Tilt: IBVS PID, Smith Feedforward, Manual PTZ & Auto-Relax
+
+1. **Chuỗi vòng kín 50 Hz (`tracker/stabilizer_pid.py`, `pipeline/servo.py`):**
+   - `PinholeCameraModel` (`atan2`) → **`1€ Filter`** (Casiez et al., CHI 2012) → **SIMC Delay-Safe IBVS PID** ($K_p \cdot L < 1/e$) + **Dual-Zone Comfort Hysteresis** (`4.8° / 1.3°`) + **S-Curve** (`Kp=2.30`, `Ki=0.17`, `Kd=0.07`, `max_rate=82 deg/s`, `max_accel=210 deg/s²`).
+2. **Smith Predictor Delay Extrapolation + Pseudo-Feedforward** *(Deng et al., Sensors 2024)*:
+   - Trong `app.py`, với track chính đang live (`hits >= 3`, `time_since_update == 0`, không che khuất) di chuyển nhanh (`>= 25 px/s`), ngoại suy vị trí bù trễ vòng kín `tau <= 65 ms` (kẹp trần `±24 px` ngang / `±14 px` dọc để tránh khuếch đại nhiễu; HUD vẫn vẽ ở vị trí thật).
+   - Trong `AxisIBVSPID.step_ibvs()`, cộng thêm thành phần feedforward vận tốc góc có giới hạn (`kff = 0.25` Pan, `0.15` Tilt, kẹp `±18°/s`) **chỉ tác dụng khi trục đang `active`** — tuyệt đối không phá trạng thái nghỉ `REST-QUIET` hay chế độ `MANUAL`.
+3. **Auto-Relax triệt tiêu tiếng rè 100% (`REST-QUIET`):** Sau khi trục đứng yên `0.35s`, PCA9685 ghi bit `LEDn_FULL_OFF (4096)` độc lập cho từng trục (Pan/Tilt), cắt dòng giữ về `0 mA` để hộp số `180:1` tự khóa góc im lặng hoàn toàn.
+4. **Manual PTZ & Shutdown Idle:** Hỗ trợ chuyển `MANUAL` / `MANUAL-QUIET` (bước `3°/6°/12°`, giữ jog, về tâm `CTR`) qua Web UI; khi bấm `./tracking.sh stop` (`SIGINT`), `_return_to_idle_smoothly()` lướt êm cả 2 trục về **`(pan=90.0°, tilt=93.0°)`** rồi mới cắt `4096 Full-OFF`.
 
 ---
 
-## 9. Cách đổi Model khi chạy
+## 7. Web UI Tương tác & Streaming Wi-Fi 24 FPS (`pipeline/stream.py`)
 
-Hiện tại trong `/home/pi/speaker_tracking/` đã cài sẵn 3 model xuất từ nhánh `DetectOcc` (`Precision = 0.8890`, sạch false positive), có thể đổi qua lại bất kỳ lúc nào mà không cần sửa code:
-
-| Tên thư mục Model | Input (`W×H`) | PiSP `lores` | Latency / Pi 5 | Phù hợp nhất cho |
-|---|---|---|---|---|
-| **`model_occ_320x576`** *(Mặc định)* | `576 × 320` | `568 × 320` | `~26.8–28.4 ms` | Bắt người xa `11m+`, nhiều người trong hội trường (`40 FPS`) |
-| **`model_occ_256x416`** | `416 × 256` | `416 × 234` | `~15.5–17.0 ms` | Cân bằng nhanh/mát CPU, hỗ trợ FPS cao `50–60 FPS` |
-| **`model_occ_192x320`** | `320 × 192` | `320 × 180` | `~7.9–9.2 ms` | Siêu nhẹ/mát tối đa, tracking tốc độ cao `60–90 FPS` người ở gần |
-
-### 3 cách đổi Model trên Raspberry Pi 5
-1. **Đổi tạm 1 lần bằng biến `MODEL=` trước lệnh `start_tracking.sh` (khuyên dùng)**:
-   ```bash
-   cd /home/pi/speaker_tracking
-   MODEL=model_occ_256x416 ./start_tracking.sh
-   # Hoặc kết hợp đổi FPS + Model:
-   MODEL=model_occ_192x320 FPS=60 ./start_tracking.sh
-   ```
-2. **Đổi mặc định lâu dài trong `start_tracking.sh`**: mở `/home/pi/speaker_tracking/start_tracking.sh` và sửa dòng `MODEL="${MODEL:-model_occ_320x576}"` thành tên model bạn muốn.
-3. **Truyền cờ `--model` khi chạy trực tiếp `run_tracking.py`**:
-   ```bash
-   /home/pi/ai_env/bin/python /home/pi/speaker_tracking/run_tracking.py \
-     --model /home/pi/speaker_tracking/model_occ_256x416 \
-     --enable-servo --stream --tilt-sign 1 --fps 40
-   ```
+- **Bảng điều khiển đầy đủ trên trình duyệt (`http://<pi-ip>:8080/`):**
+  - **Tracking & Chế độ:** `Mode: GROUP ↔ SPEAKER` (`/toggle_mode`, phím `[T]`), `Next Speaker` (`[N]`), `Capture` (`/capture`), `Auto-Zoom` (`/toggle_zoom`, lossless `1.00x–1.45x` từ `1280×720` xuống `640×360`), `Boxes` (`/toggle_boxes`, `[H]`), `FOV: 80 ↔ 120` (`/toggle_fov`).
+  - **Manual PTZ:** Bật/tắt `Manual PTZ` (`/manual_ptz`, phím `[M]`), D-pad nhấn bước `3°/6°/12°` hoặc nhấn giữ (`WASD`/mũi tên), nút `CTR` đưa về tâm.
+  - **Telemetry nhẹ (`~0.1%` CPU Core 0):** `/metrics.json` poll `2.5 Hz` (~800 bytes), render HTML/DOM 100% trên trình duyệt; đọc nhiệt độ cache `1 Hz`.
+- **Tối ưu chống khựng/freeze Wi-Fi & `libjpeg-turbo` NEON:**
+  - Điều nhịp bằng **phase accumulator `_next_publish_t`** + `stream_push_interval = min(0.015, 0.45 / stream_fps)`.
+  - Tối ưu TCP socket: `TCP_NODELAY = 1`, `SO_SNDBUF = 65536` (`64 KB`), `settimeout(5.0)` (tránh tích tụ hàng đợi TCP gây lag 0.5–1s).
+  - **`_TurboJpegEncoder` Zero-Alloc:** Bọc trực tiếp `/usr/lib/aarch64-linux-gnu/libturbojpeg.so.0` qua `ctypes` (`TJFLAG_FASTDCT | TJFLAG_NOREALLOC`, `TJSAMP_420`) với bộ đệm cấp phát trước cố định → nén 720p chỉ **`4.31 ms`** (nhanh hơn `4.77 ms` của `cv2.imencode`, 0 lần malloc/frame).
 
 ---
 
-## 10. Lệnh Vận hành Nhanh trên Pi 5
+## 8. Tối ưu Hệ thống, Nhiệt độ, Điện năng & Mạng trên Raspberry Pi 5
+
+1. **Tản nhiệt & DVFS cân bằng (`/boot/firmware/config.txt`):** Active Cooler quay liên tục từ `25°C` (`100%` PWM từ `42°C`, `~8.700–9.000 RPM`); gỡ ép xung `2.7 GHz` về DVFS chuẩn **`1.5–2.4 GHz`** giúp giảm `>50%` công suất lõi lúc nghỉ (`0.954V → 0.785V`), giữ tải 56 FPS ổn định ở **`50–59.5°C`**.
+2. **Tắt Wi-Fi Power Save vĩnh viễn:** Chạy `iw dev wlan0 set power_save off` và lưu cố định trong `/etc/NetworkManager/conf.d/wifi-powersave-off.conf` (`wifi.powersave = 2`) — triệt tiêu hiện tượng chip Wi-Fi ngủ ngắn mỗi 5–10s làm đứng hình `/stream.mjpg`.
+3. **Định tuyến mạng song song & Dọn sạch tài nguyên:** `eth0` đặt `ipv4.never-default yes` chạy song song với `wlan0`; dọn sạch 2 file ONNX YuNet/SFace (`37.2 MB`) và xác nhận `0` tiến trình con, `0` rò rỉ `/dev/shm/psm_*` sau mỗi lần `stop`.
+
+---
+
+## 9. Kết quả Kiểm chứng & Benchmark Tổng hợp trên Pi 5 (`FPS=56`, `model_occ_320x576`)
+
+| Chỉ số đo thực tế | Baseline (`refactor/core-pipeline` `77bae54`) | Mặc định — AdaScale ON (`e39ed99`) | Đối chứng — Cố định `576×320` (`--no-adaptive-scale`) |
+| :--- | :---: | :---: | :---: |
+| **`pipeline_fps`** (Core 1) | `55.9 FPS` | **`55.9–56.1 FPS`** | **`56.0–56.1 FPS`** |
+| **`ai_fps`** (Cores 2–3) | `28.4 FPS` | **`48.4–49.5 FPS`** (`416×256`) / **`30.3–30.6 FPS`** (`576×320`) | **`29.4–30.0 FPS`** (`576×320`) |
+| **Wi-Fi `/stream.mjpg`** | `23.9 FPS` (`p95=78.0ms`, `max=125.0ms`) | **`24.0 FPS`** (`p95=63.0ms`, **`max=79.0ms`**, `0` gaps `>180ms`) | — |
+| **JPEG Encode 720p** | `4.77 ms` (OpenCV) | **`4.31 ms`** (`libjpeg-turbo NEON`, zero-alloc) | **`4.31 ms`** |
+| **MediaPipe Idle Tick** | `45.3 ms` (Palm SSD FP32) | **`0.76 ms/tick`** (Reducto skip lúc đứng yên) | **`0.76 ms/tick`** |
+| **OSNet x0.25 Re-ID** | `11.9–18.2 ms` (`90.3 ms` lazy-load) | `11.9–18.2 ms` (`(512,)` L2-norm) | `11.9–18.2 ms` |
+| **Anti-Coast-Drift (~5m)** | `18.85 px` | **`18.84 px`** (`<= 20.0 px`) | **`18.84 px`** |
+| **Nhiệt độ CPU** | `54.5°C` | `50.1–59.5°C` | `58.4–59.5°C` |
+
+---
+
+## 10. Lệnh Vận hành Nhanh & Đổi Model trên Pi 5
+
+Ba model `DetectOcc` (`Precision = 0.8890`) cài sẵn trong `/home/pi/speaker_tracking/`:
+
+| Thư mục Model | Input (`W×H`) | Thời gian NCNN thuần (2T) | Vai trò |
+| :--- | :---: | :---: | :--- |
+| **`model_occ_320x576`** *(Mặc định — tầng Xa)* | `576 × 320` | `26.63 ms` (`37.5 FPS`) | Tầm xa `5–11m+`, phòng tối/CLAHE, đông người |
+| **`model_occ_256x416`** *(AdaScale — tầng Gần/Trung)* | `416 × 256` | `15.15 ms` (`66.0 FPS`) | Tự động kích hoạt ở cự ly gần/trung (`ai_fps ~48–49.5 FPS`) |
+| **`model_occ_192x320`** *(Tùy chọn siêu nhẹ)* | `320 × 192` | `8.26 ms` (`121.1 FPS`) | Chạy cực mát, tầm gần tốc độ cao |
 
 ```bash
 cd /home/pi/speaker_tracking
 
-# Khởi chạy / Đổi model / Dừng pipeline
-./start_tracking.sh                          # Chạy nền mặc định 40 FPS (model_occ_320x576)
-MODEL=model_occ_256x416 ./start_tracking.sh  # Chạy nền với model_occ_256x416
-FPS=60 ./start_tracking.sh                   # Chạy nền ở 60 FPS (FOV 80 độ)
-./start_tracking.sh fg                       # Chạy foreground (Ctrl+C để dừng)
-./start_tracking.sh stop                     # Đưa servo về idle (~2.5s) rồi tắt hẳn
+# Khởi chạy / Dừng pipeline
+./tracking.sh                                        # Chạy nền mặc định 56 FPS (AdaScale 576x320 <-> 416x256)
+./tracking.sh fg                                     # Chạy foreground xem log trực tiếp (Ctrl+C để dừng)
+./tracking.sh stop                                   # Lướt servo về idle (90°, 93°) rồi tắt sạch
+
+# Tùy chọn cấu hình nâng cao
+EXTRA_ARGS="--no-adaptive-scale" ./tracking.sh fg    # Khóa cứng 576x320 (tắt AdaScale)
+MODEL=model_occ_256x416 ./tracking.sh                # Chạy thuần model 416x256
+FPS=56 ./tracking.sh fg                              # Chỉ định rõ FPS (mặc định 56)
 
 # Giám sát phần cứng & Telemetry
-./power_watch.py                             # Xem công suất (W), Core V/A, nhiệt độ, RPM mỗi 1s
+./power_watch.py                                     # Công suất (W), Core V/A, nhiệt độ, RPM mỗi giây
 tail -f /home/pi/speaker_tracking/run.log
 curl -s http://127.0.0.1:8080/metrics.json | python3 -m json.tool
 ```
